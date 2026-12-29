@@ -394,7 +394,8 @@ impl LsRefsLine {
                 let _ = std::fmt::Write::write_fmt(&mut s, format_args!(" symref-target:{t}"));
             };
         }
-        if args.peel && !self.peeled.is_empty() {
+        // `peeled == oid` (a lightweight tag recorded by older writers) is not annotated.
+        if args.peel && !self.peeled.is_empty() && self.peeled != self.oid {
             {
                 let _ = std::fmt::Write::write_fmt(&mut s, format_args!(" peeled:{}", self.peeled));
             };
@@ -1392,7 +1393,9 @@ impl LocalRepo {
                             )
                         })?;
                         if let Ok(oid) = gix_hash::ObjectId::from_hex(u.new_oid.as_bytes()) {
+                            // A lightweight tag peels to itself: no `^{}` line for it.
                             peeled = peel_tag(r, oid)
+                                .filter(|p| *p != oid)
                                 .map(|p| p.to_hex().to_string())
                                 .unwrap_or_default();
                         }
@@ -1433,7 +1436,8 @@ impl LocalRepo {
                     format_args!("{} {}\n", r.oid, r.name),
                 );
             };
-            if !r.peeled.is_empty() {
+            // `peeled == oid` (a lightweight tag recorded by older writers) is not annotated.
+            if !r.peeled.is_empty() && r.peeled != r.oid {
                 {
                     let _ =
                         std::fmt::Write::write_fmt(&mut content, format_args!("^{}\n", r.peeled));
@@ -1505,9 +1509,10 @@ impl LocalRepo {
                 let peeled = if !u.new_peeled.is_empty() {
                     u.new_peeled.clone()
                 } else if u.name.starts_with("refs/tags/") {
+                    // A lightweight tag peels to itself: no `^{}` line for it.
                     gix_hash::ObjectId::from_hex(u.new_oid.as_bytes())
                         .ok()
-                        .and_then(|oid| peel_tag(&repo, oid))
+                        .and_then(|oid| peel_tag(&repo, oid).filter(|p| *p != oid))
                         .map(|p| p.to_hex().to_string())
                         .unwrap_or_default()
                 } else {
@@ -3058,9 +3063,12 @@ pub(crate) fn read_refs(repo_path: &Path) -> Result<RefSnapshotData, GitError> {
             let Some(oid) = gix_hash::ObjectId::from_hex(r.oid.as_bytes()).ok() else {
                 continue;
             };
-            let peeled = peeled_by_oid
-                .entry(r.oid.clone())
-                .or_insert_with(|| peel_tag(&repo, oid).map(|p| p.to_hex().to_string()));
+            let peeled = peeled_by_oid.entry(r.oid.clone()).or_insert_with(|| {
+                // A lightweight tag peels to itself: no `^{}` line for it.
+                peel_tag(&repo, oid)
+                    .filter(|p| *p != oid)
+                    .map(|p| p.to_hex().to_string())
+            });
             if let Some(peeled) = peeled {
                 r.peeled.clone_from(peeled);
             }
