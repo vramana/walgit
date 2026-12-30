@@ -101,19 +101,7 @@ impl S3Store {
             &secret_key,
             std::env::var("AWS_SESSION_TOKEN").ok(),
         );
-        let region = aws_sdk_s3::config::Region::new(cfg.s3.region.clone());
-
-        let mut s3_config = aws_sdk_s3::Config::builder()
-            .region(region)
-            .credentials_provider(creds)
-            .force_path_style(cfg.s3.force_path_style)
-            .behavior_version_latest();
-
-        if !cfg.s3.endpoint.is_empty() {
-            s3_config = s3_config.endpoint_url(&cfg.s3.endpoint);
-        }
-
-        let client = S3Client::from_conf(s3_config.build());
+        let client = production_client(cfg, creds);
         let http = reqwest::Client::builder().build()?;
 
         Ok(S3Store {
@@ -914,7 +902,22 @@ impl S3Store {
             builder = builder.content_type(ct);
         }
 
-        let result = builder.send().await;
+        let result = if matches!(opts.mode, PutMode::Overwrite) {
+            builder.send().await
+        } else {
+            // Never let the SDK retry a conditional PUT: a retry after a lost response sees our
+            // own write as a failed precondition (`If-Match` no longer current, the object now
+            // exists), and the caller would take a landed write for a lost one. Ambiguous
+            // failures surface here and are settled by re-reading (`put_settled`).
+            builder
+                .customize()
+                .config_override(
+                    aws_sdk_s3::config::Builder::default()
+                        .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled()),
+                )
+                .send()
+                .await
+        };
         match result {
             Ok(resp) => {
                 let etag = resp.e_tag().map(|s| s.trim_matches('"').to_owned());
@@ -1077,6 +1080,21 @@ impl S3Store {
             .map_err(|e| classify_error("abort multipart", &e))?;
         Ok(())
     }
+}
+
+/// The SDK client as production builds it (SDK default retries for everything except
+/// conditional PUTs, which `put_once` sends with retries off).
+fn production_client(cfg: &walgit_config::StoreConfig, creds: Credentials) -> S3Client {
+    let region = aws_sdk_s3::config::Region::new(cfg.s3.region.clone());
+    let mut s3_config = aws_sdk_s3::Config::builder()
+        .region(region)
+        .credentials_provider(creds)
+        .force_path_style(cfg.s3.force_path_style)
+        .behavior_version_latest();
+    if !cfg.s3.endpoint.is_empty() {
+        s3_config = s3_config.endpoint_url(&cfg.s3.endpoint);
+    }
+    S3Client::from_conf(s3_config.build())
 }
 
 fn static_credentials(
@@ -1285,6 +1303,14 @@ mod tests {
     async fn scripted_s3(
         script: Vec<Reply>,
     ) -> (S3Store, std::sync::Arc<std::sync::Mutex<Vec<Seen>>>) {
+        scripted_s3_with(script, false).await
+    }
+
+    /// [`scripted_s3`] with the production client (SDK default retries) when `production`.
+    async fn scripted_s3_with(
+        script: Vec<Reply>,
+        production: bool,
+    ) -> (S3Store, std::sync::Arc<std::sync::Mutex<Vec<Seen>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1340,8 +1366,17 @@ mod tests {
                 });
             }
         });
+        let client = if production {
+            let mut cfg = walgit_config::StoreConfig::default();
+            cfg.s3.endpoint = format!("http://127.0.0.1:{port}");
+            cfg.s3.region = "us-east-1".into();
+            cfg.s3.force_path_style = true;
+            production_client(&cfg, static_credentials("test", "test", None))
+        } else {
+            client_for(&format!("http://127.0.0.1:{port}"))
+        };
         let store = S3Store {
-            client: client_for(&format!("http://127.0.0.1:{port}")),
+            client,
             bucket: "b".into(),
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
             multipart_threshold: u64::MAX,
@@ -1356,6 +1391,46 @@ mod tests {
             .iter()
             .map(|s| s.method.clone())
             .collect()
+    }
+
+    /// The production client must not retry a conditional PUT behind our back: a lost
+    /// response followed by an SDK retry turns our own landed write into a 412, and the
+    /// manifest CAS would then delete a log segment the manifest references.
+    #[tokio::test]
+    async fn production_client_does_not_retry_conditional_puts() {
+        for mode in [PutMode::Update(Version::new("v1")), PutMode::Create] {
+            let (store, seen) = scripted_s3_with(
+                vec![s3_error(500, "UnknownError"), ok_get("v2", b"ours")],
+                true,
+            )
+            .await;
+            let meta = store
+                .put(
+                    "k",
+                    PutBody::Bytes(Bytes::from_static(b"ours")),
+                    mode.clone().into(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(meta.version, Version::new("v2"));
+            assert_eq!(methods(&seen), ["PUT", "GET"], "{mode:?}");
+        }
+    }
+
+    /// Unconditional PUTs keep the SDK's retries (they are idempotent).
+    #[tokio::test]
+    async fn production_client_retries_unconditional_puts() {
+        let (store, seen) =
+            scripted_s3_with(vec![s3_error(500, "InternalError"), ok_put("v1")], true).await;
+        store
+            .put(
+                "k",
+                PutBody::Bytes(Bytes::from_static(b"x")),
+                PutMode::Overwrite.into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(methods(&seen), ["PUT", "PUT"]);
     }
 
     /// Hetzner Object Storage returns `ETag`s quoted, but honours `If-Match` on PUT only with the

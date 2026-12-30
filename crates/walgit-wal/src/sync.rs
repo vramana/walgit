@@ -542,6 +542,26 @@ pub(crate) async fn reconcile_packs_inner(
     level: SyncLevel,
     background_history: bool,
 ) -> Result<(), WalError> {
+    // Manifests written before publishes deduplicated their packs can list one pack twice
+    // (one commit pushed to two branches in one batch); two downloads of it into the same
+    // temporary path then collide. Work on the set.
+    let deduped;
+    let manifest = {
+        let mut seen = std::collections::HashSet::new();
+        if manifest
+            .packs
+            .iter()
+            .all(|p| seen.insert(p.checksum.as_str()))
+        {
+            manifest
+        } else {
+            let mut m = manifest.clone();
+            let mut seen = std::collections::HashSet::new();
+            m.packs.retain(|p| seen.insert(p.checksum.clone()));
+            deduped = m;
+            &deduped
+        }
+    };
     let store = &handle.store;
     let local = &handle.local;
     let segmented = manifest.packs.iter().any(|p| !p.pack_groups.is_empty());

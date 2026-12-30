@@ -526,14 +526,12 @@ impl RepoHandle {
                     mode.into(),
                 )
                 .await;
-            let committed = match result {
-                Ok(meta) => Some((updated, meta.version)),
-                Err(StoreError::PreconditionFailed { .. }) => None,
-                Err(error) => match crate::publish::cas_landed(&self.store, &slot).await? {
-                    Some(pair) => Some(pair),
-                    None => return Err(error.into()),
-                },
-            };
+            let committed =
+                match crate::publish::resolve_cas(&self.store, &slot, result, updated).await {
+                    crate::publish::CasOutcome::Committed(m, v) => Some((*m, v)),
+                    crate::publish::CasOutcome::Lost => None,
+                    crate::publish::CasOutcome::Unknown(error) => return Err(error.into()),
+                };
             if let Some((committed, version)) = committed {
                 let _sync = self.sync_mutex.lock().await;
                 let applied = self.state.lock().applied_seq;

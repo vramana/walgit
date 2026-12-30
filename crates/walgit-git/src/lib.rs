@@ -2474,6 +2474,7 @@ impl LocalRepo {
                 );
             };
         }
+        self.clear_stale_commit_graph_lock();
         let mut args = vec!["write", "--split", "--stdin-packs"];
         if changed_paths {
             args.push("--changed-paths");
@@ -2490,6 +2491,22 @@ impl LocalRepo {
         }
         self.refresh_async().await?;
         Ok(())
+    }
+
+    /// A `commit-graph-chain.lock` older than [`STALE_COMMIT_GRAPH_LOCK`] belongs to a writer
+    /// that died (a killed process): git never removes it, and every later
+    /// `commit-graph write` fails on it. Remove it.
+    fn clear_stale_commit_graph_lock(&self) {
+        let lock = self.commit_graphs_dir().join("commit-graph-chain.lock");
+        let stale = std::fs::metadata(&lock)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > STALE_COMMIT_GRAPH_LOCK);
+        if stale {
+            tracing::warn!(repo = %self.inner.id, path = %lock.display(), "removing a stale commit-graph lock (its writer died)");
+            let _ = std::fs::remove_file(&lock);
+        }
     }
 
     /// Full `git fsck` of the local copy, streaming every output line (stdout
@@ -3150,6 +3167,10 @@ fn peel_tag(repo: &gix::Repository, oid: gix_hash::ObjectId) -> Option<gix_hash:
     }
     None
 }
+
+/// Age past which a commit-graph lock is taken to be abandoned: incremental
+/// `commit-graph write --split` runs take seconds.
+const STALE_COMMIT_GRAPH_LOCK: std::time::Duration = std::time::Duration::from_mins(10);
 
 /// Build the v2 fetch command pkt-line request bytes from a typed request.
 pub fn build_v2_fetch_request(req: &UploadPackRequest) -> Vec<u8> {

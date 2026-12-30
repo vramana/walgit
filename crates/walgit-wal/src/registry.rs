@@ -157,10 +157,9 @@ impl Registry {
     /// Other instances notice on their next freshness check (manifest GET -> 404).
     pub async fn delete(&self, id: &RepoId) -> Result<(), WalError> {
         let prefixed = Prefixed::new(self.store.clone(), id.store_prefix());
-        if get_message::<Manifest>(&prefixed, keys::MANIFEST)
-            .await?
-            .is_none()
-        {
+        // Presence, not contents: a repository whose manifest does not decode must still be
+        // removable.
+        if prefixed.head(keys::MANIFEST).await?.is_none() {
             return Err(WalError::NotFound);
         }
         // Drop the handle first so no request on this instance publishes into a

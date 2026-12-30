@@ -341,10 +341,60 @@ pub(crate) async fn sweep_burned(store: &Prefixed, slot: &LogSlot) {
     }
 }
 
-/// After a manifest CAS `PreconditionFailed`: CAS-delete *our* segment (only
-/// the version we wrote; never anything a later writer put there).
+/// After a manifest CAS that [`resolve_cas`] judged [`CasOutcome::Lost`]: CAS-delete *our*
+/// segment (only the version we wrote; never anything a later writer put there). Only `Lost`
+/// proves the segment unreferenced; never call this on an error alone.
 pub(crate) async fn drop_own_slot(store: &Prefixed, slot: &LogSlot) {
     let _ = store.delete(&slot.key, Some(slot.version.clone())).await;
+}
+
+/// What a manifest CAS carrying `slot` did, decided from the bucket, not from the response.
+pub(crate) enum CasOutcome {
+    /// The manifest references our segment: committed (possibly with later writers on top).
+    Committed(Box<Manifest>, walgit_store::Version),
+    /// The manifest moved on without our segment, and our `If-Match` can never apply: the
+    /// segment is unreferenced and ours to delete.
+    Lost,
+    /// Cannot tell (the manifest could not be read, or a checkpoint may have folded our
+    /// entries in): keep the segment, report the error.
+    Unknown(StoreError),
+}
+
+/// Resolve a manifest CAS result. Neither an error nor a 412 is evidence about our write: a
+/// response can be lost after the write landed, and a retried request then sees its own write
+/// as a failed precondition. So every failure re-reads the manifest and looks for our segment.
+pub(crate) async fn resolve_cas(
+    store: &Prefixed,
+    slot: &LogSlot,
+    result: Result<walgit_store::ObjectMeta, StoreError>,
+    updated: Manifest,
+) -> CasOutcome {
+    let error = match result {
+        Ok(meta) => return CasOutcome::Committed(Box::new(updated), meta.version),
+        Err(e) => e,
+    };
+    let precondition = matches!(error, StoreError::PreconditionFailed { .. });
+    match cas_landed(store, slot).await {
+        Ok(Some((manifest, version))) => {
+            tracing::warn!(key = %slot.key, %error, "manifest CAS failed but our segment is in the manifest: committed");
+            CasOutcome::Committed(Box::new(manifest), version)
+        }
+        Ok(None) if precondition && !folded_by_checkpoint(store, slot).await => CasOutcome::Lost,
+        Ok(None) | Err(_) => CasOutcome::Unknown(error),
+    }
+}
+
+/// Whether the current checkpoint covers `slot`'s seqs: a checkpoint trims the segments it
+/// folds in, so "not listed" no longer says "not committed".
+async fn folded_by_checkpoint(store: &Prefixed, slot: &LogSlot) -> bool {
+    match crate::store_proto::get_message::<Manifest>(store, keys::MANIFEST).await {
+        Ok(Some((_, m))) => m
+            .checkpoint
+            .as_ref()
+            .is_some_and(|cp| cp.seq >= slot.first_seq),
+        // Unreadable: assume the worst (keep the segment).
+        _ => true,
+    }
 }
 
 /// After a manifest CAS failed with a non-412 error: did the write land?
@@ -647,6 +697,10 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
         let build = |first_seq: u64| -> (Vec<LogEntry>, Vec<PackRef>) {
             let mut entries = Vec::with_capacity(valid_indices.len());
             let mut new_packs = Vec::new();
+            // A pack is listed once: two pushes of the same objects in one batch (one commit to
+            // two branches) ingest identical packs, and a pack already live needs no new entry.
+            let mut listed: std::collections::HashSet<String> =
+                manifest.packs.iter().map(|p| p.checksum.clone()).collect();
             for (offset, (req, _)) in batch
                 .iter()
                 .zip(&verified)
@@ -654,11 +708,15 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
                 .enumerate()
             {
                 let seq = first_seq + offset as u64;
-                let pack_ref = req.pack.as_ref().map(|p| {
-                    let mut descriptor = pack_ref_from_ingested(p, seq);
-                    descriptor.published_at = Some(published_at);
-                    descriptor
-                });
+                let pack_ref = req
+                    .pack
+                    .as_ref()
+                    .map(|p| {
+                        let mut descriptor = pack_ref_from_ingested(p, seq);
+                        descriptor.published_at = Some(published_at);
+                        descriptor
+                    })
+                    .filter(|d| listed.insert(d.checksum.clone()));
                 if let Some(pr) = &pack_ref {
                     new_packs.push(pr.clone());
                 }
@@ -761,32 +819,21 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
             )
             .instrument(span.clone())
             .await;
-        // A non-412 error is ambiguous: the bucket may have applied the CAS and
-        // lost the response. Look before deciding.
-        let committed: Option<(Manifest, walgit_store::Version)> = match cas {
-            Ok(meta) => Some((updated, meta.version)),
-            Err(StoreError::PreconditionFailed { .. }) => None,
-            Err(e) => match cas_landed(&handle.store, &slot)
+        // Decided from the bucket, never from the response alone (see `resolve_cas`).
+        let committed: Option<(Manifest, walgit_store::Version)> =
+            match resolve_cas(&handle.store, &slot, cas, updated)
                 .instrument(span.clone())
                 .await
             {
-                Ok(Some((fresh, version))) => {
-                    tracing::warn!(repo = %handle.id, seq = last_seq, "manifest CAS errored but landed: {e}");
-                    Some((fresh, version))
-                }
-                Ok(None) => {
-                    // Outcome unknown. Leave the segment: a later writer burns past
-                    // it and sweeps it; deleting here could race a lost-response
-                    // commit that `cas_landed` itself failed to observe.
+                CasOutcome::Committed(m, v) => Some((*m, v)),
+                CasOutcome::Lost => None,
+                CasOutcome::Unknown(e) => {
+                    // Leave the segment: a later writer burns past it and sweeps it; deleting
+                    // here could remove a committed segment.
                     let msg = e.to_string();
                     return finish_with_error_msg(batch, &valid_indices, &msg, WalError::Store(e));
                 }
-                Err(e2) => {
-                    let msg = format!("{e} (and re-reading the manifest failed: {e2})");
-                    return finish_with_error_msg(batch, &valid_indices, &msg, WalError::Store(e));
-                }
-            },
-        };
+            };
 
         if let Some((committed, version)) = committed {
             // The local commit — ref txns applied, then the new manifest version advertised — happens
@@ -1195,16 +1242,10 @@ pub(crate) async fn publish_compact_classified(
                 mode.into(),
             )
             .await;
-        let committed = match cas {
-            Ok(meta) => Some((updated, meta.version)),
-            Err(StoreError::PreconditionFailed { .. }) => None,
-            Err(e) => match cas_landed(&handle.store, &slot).await {
-                Ok(Some((fresh, version))) => {
-                    tracing::warn!(repo = %handle.id, seq, "compact manifest CAS errored but landed: {e}");
-                    Some((fresh, version))
-                }
-                Ok(None) | Err(_) => return Err(WalError::Store(e)),
-            },
+        let committed = match resolve_cas(&handle.store, &slot, cas, updated).await {
+            CasOutcome::Committed(m, v) => Some((*m, v)),
+            CasOutcome::Lost => None,
+            CasOutcome::Unknown(e) => return Err(WalError::Store(e)),
         };
         if let Some((committed, version)) = committed {
             let _sync = handle.sync_mutex.lock().await;
@@ -1484,16 +1525,22 @@ pub(crate) async fn publish_settings_impl(
             Some(v) => PutMode::Update(v.clone()),
             None => PutMode::Create,
         };
-        match handle
+        let cas = handle
             .store
             .put(
                 keys::MANIFEST,
                 PutBody::Bytes(bytes::Bytes::from(buf)),
                 mode.into(),
             )
-            .await
-        {
-            Ok(meta) => {
+            .await;
+        let direct = cas.as_ref().ok().map(|m| m.version.clone());
+        match resolve_cas(&handle.store, &slot, cas, updated.clone()).await {
+            CasOutcome::Committed(_, version) if direct.as_ref() == Some(&version) => {
+                let meta = walgit_store::ObjectMeta {
+                    key: keys::MANIFEST.into(),
+                    size: 0,
+                    version,
+                };
                 let _sync = handle.sync_mutex.lock().await;
                 if !handle.adopt_manifest(Arc::new(updated.clone()), meta.version.clone()) {
                     return Ok(revision);
@@ -1517,7 +1564,13 @@ pub(crate) async fn publish_settings_impl(
                 tracing::info!(repo = %handle.id, seq, revision, author, "settings published");
                 return Ok(revision);
             }
-            Err(StoreError::PreconditionFailed { .. }) => {
+            CasOutcome::Committed(..) => {
+                // Landed though the response said otherwise: the next sync picks it up.
+                handle.manifest_version.lock().take();
+                sweep_burned(&handle.store, &slot).await;
+                return Ok(revision);
+            }
+            CasOutcome::Lost => {
                 drop_own_slot(&handle.store, &slot).await;
                 attempts += 1;
                 if attempts >= max_retries {
@@ -1525,7 +1578,7 @@ pub(crate) async fn publish_settings_impl(
                 }
                 continue;
             }
-            Err(e) => return Err(WalError::Store(e)),
+            CasOutcome::Unknown(e) => return Err(WalError::Store(e)),
         }
     }
 }
@@ -1562,6 +1615,92 @@ mod claim_tests {
         let err = put_immutable_create(&store, "wal/q.pack".into(), path).await;
         assert!(err.is_err());
         assert!(truth.head("repos/o/packs/wal/q.pack").await?.is_none());
+        Ok(())
+    }
+
+    /// A failed manifest CAS is resolved from the bucket. A 412 is not "lost": a retried
+    /// request sees its own landed write that way, and by the time we look another writer
+    /// may have committed on top of it. Only a manifest that provably cannot reference our
+    /// segment makes it ours to delete.
+    #[tokio::test]
+    async fn a_failed_manifest_cas_is_resolved_from_the_bucket() -> anyhow::Result<()> {
+        let truth = walgit_store::memory::MemoryStore::shared();
+        let store = Prefixed::new(truth, "repos/o/resolve/");
+        let encode = |seq| {
+            frame::encode_entries([&LogEntry {
+                seq,
+                kind: EntryKind::Push as i32,
+                ..Default::default()
+            }])
+        };
+        let ClaimOutcome::Claimed(ours) = claim_log_slot(&store, 0, encode).await? else {
+            anyhow::bail!("uncontended claim expected");
+        };
+        let seg = |key: &str, seq: u64, size: usize| LogSegmentRef {
+            key: key.into(),
+            first_seq: seq,
+            last_seq: seq,
+            size: size as u64,
+            sealed: true,
+        };
+        let manifest =
+            |head: u64, segments: Vec<LogSegmentRef>, checkpoint: Option<u64>| Manifest {
+                format_version: walgit_proto::WAL_FORMAT_VERSION,
+                object_format: "sha1".into(),
+                head_seq: head,
+                min_seq: 1,
+                log_segments: segments,
+                checkpoint: checkpoint.map(|seq| walgit_proto::v1::CheckpointRef {
+                    seq,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+        let precondition = || {
+            Err(StoreError::PreconditionFailed {
+                key: keys::MANIFEST.into(),
+                current: None,
+            })
+        };
+        let lost_response = || Err(StoreError::Retryable(anyhow::anyhow!("connection reset")));
+        let ours_seg = seg(&ours.key, 1, ours.bytes.len());
+
+        // Our CAS landed and another writer committed seq 2 on top before we looked.
+        let on_top = manifest(2, vec![ours_seg.clone(), seg("log/2.pb", 2, 10)], None);
+        store
+            .put_bytes(keys::MANIFEST, on_top.encode_to_vec(), PutMode::Overwrite)
+            .await?;
+        for result in [precondition(), lost_response()] {
+            assert!(matches!(
+                resolve_cas(&store, &ours, result, Manifest::default()).await,
+                CasOutcome::Committed(m, _) if m.head_seq == 2
+            ));
+        }
+
+        // Someone else won seq 1: our segment is unreferenced and cannot become referenced.
+        let theirs = manifest(1, vec![seg("log/elsewhere.pb", 1, 10)], None);
+        store
+            .put_bytes(keys::MANIFEST, theirs.encode_to_vec(), PutMode::Overwrite)
+            .await?;
+        assert!(matches!(
+            resolve_cas(&store, &ours, precondition(), Manifest::default()).await,
+            CasOutcome::Lost
+        ));
+        // ...but a bare error (not a 412) is never enough to delete.
+        assert!(matches!(
+            resolve_cas(&store, &ours, lost_response(), Manifest::default()).await,
+            CasOutcome::Unknown(_)
+        ));
+
+        // A checkpoint covering our seq trims segments: "not listed" proves nothing.
+        let folded = manifest(3, vec![], Some(2));
+        store
+            .put_bytes(keys::MANIFEST, folded.encode_to_vec(), PutMode::Overwrite)
+            .await?;
+        assert!(matches!(
+            resolve_cas(&store, &ours, precondition(), Manifest::default()).await,
+            CasOutcome::Unknown(_)
+        ));
         Ok(())
     }
 

@@ -184,7 +184,13 @@ async fn test_put_create_wins_once(store: &DynStore, key: &str) {
                     },
                 )
                 .await;
-            result.is_ok()
+            match result {
+                Ok(_) => true,
+                // Losing is a failed precondition; anything else (a missing bucket, a 5xx the
+                // store layer could not settle) is a broken setup or a bug, not "didn't win".
+                Err(StoreError::PreconditionFailed { .. }) => false,
+                Err(e) => panic!("Create contender {i}: unexpected error {e:?}"),
+            }
         }));
     }
 
@@ -683,7 +689,9 @@ async fn s3_contract() {
         eprintln!("skipping s3_contract: WALGIT_TEST_S3_ENDPOINT not set");
         return;
     };
-    let bucket = std::env::var("WALGIT_TEST_BUCKET").unwrap_or_else(|_| "walgit-test".into());
+    let bucket = std::env::var("WALGIT_TEST_S3_BUCKET")
+        .or_else(|_| std::env::var("WALGIT_TEST_BUCKET"))
+        .unwrap_or_else(|_| "walgit-test".into());
     let _access_key =
         std::env::var("AWS_ACCESS_KEY_ID").expect("AWS_ACCESS_KEY_ID required for S3 tests");
     let _secret_key = std::env::var("AWS_SECRET_ACCESS_KEY")
