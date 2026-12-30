@@ -185,6 +185,23 @@ pub(crate) async fn put_immutable_create(
                     .map_err(WalError::Store)
             }
         }
+        // Ambiguous (5xx, no response): the PUT may have been applied. The key is
+        // content-addressed, so whatever is there now is this pack; if nothing is, write it
+        // again (a second create that loses to the first is the 412 case above).
+        Err(e) if e.is_retryable() => {
+            if store.head(&key).await?.is_some() {
+                tracing::warn!(key, error = %e, "pack create errored but the pack is there");
+                return Ok(());
+            }
+            tracing::warn!(key, error = %e, "pack create errored and nothing landed; writing it again");
+            match store.put(&key, PutBody::File(path), opts()).await {
+                Ok(_) => Ok(()),
+                Err(StoreError::PreconditionFailed { .. }) if store.head(&key).await?.is_some() => {
+                    Ok(())
+                }
+                Err(e) => Err(WalError::Store(e)),
+            }
+        }
         Err(e) => Err(WalError::Store(e)),
     }
 }
@@ -1517,6 +1534,36 @@ pub(crate) async fn publish_settings_impl(
 mod claim_tests {
     use super::*;
     use walgit_store::ObjectStoreExt;
+
+    /// A pack upload whose PUT errored after the bucket applied it (a 5xx with the write
+    /// done) is a success, not a failed push: the key is content-addressed.
+    #[tokio::test]
+    async fn a_pack_create_that_errored_but_landed_succeeds() -> anyhow::Result<()> {
+        use walgit_store::fault::{FaultPlan, FaultStore};
+        let truth = walgit_store::memory::MemoryStore::shared();
+        let fault = FaultStore::new(truth.clone(), "packs", 7);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("p.pack");
+        std::fs::write(&path, b"PACK bytes")?;
+
+        fault.set(FaultPlan {
+            p_err_after: 1.0,
+            ..FaultPlan::default()
+        });
+        let store = Prefixed::new(fault.clone(), "repos/o/packs/");
+        put_immutable_create(&store, "wal/p.pack".into(), path.clone()).await?;
+        assert!(truth.head("repos/o/packs/wal/p.pack").await?.is_some());
+
+        // Nothing ever lands: the error surfaces (after one more attempt).
+        fault.set(FaultPlan {
+            p_err_before: 1.0,
+            ..FaultPlan::default()
+        });
+        let err = put_immutable_create(&store, "wal/q.pack".into(), path).await;
+        assert!(err.is_err());
+        assert!(truth.head("repos/o/packs/wal/q.pack").await?.is_none());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn recreated_claims_have_distinct_bytes_and_resolution_checks_identity()

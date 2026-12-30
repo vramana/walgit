@@ -15,9 +15,14 @@
 //! ## Conditional PUT
 //!
 //! `PutMode::Create`    → `If-None-Match: *`  (object must not exist).
-//! `PutMode::Update(v)` → `If-Match: <etag>`  (CAS on current `ETag`).
+//! `PutMode::Update(v)` → `If-Match: <etag>`  (CAS on current `ETag`), the `ETag`
+//! *unquoted*: Hetzner Object Storage rejects the quoted form with 412 even when it is
+//! current (`conditional_headers_carry_unquoted_etags`).
 //! On failure the SDK returns a `PreconditionFailed` service error; we fill
-//! `current` via a follow-up HEAD when the SDK doesn't include it.
+//! `current` via a follow-up HEAD when the SDK doesn't include it. A 5xx on a
+//! conditional PUT is ambiguous and is settled by re-reading the object
+//! (`S3Store::put_settled`): Hetzner answers many losing conditional PUTs with
+//! `500 UnknownError` instead of 412.
 //!
 //! ## Conditional DELETE
 //!
@@ -64,6 +69,16 @@ pub struct S3Store {
     http: reqwest::Client,
     multipart_threshold: u64,
     multipart_part_size: u64,
+}
+
+/// Attempts of a conditional PUT whose errors left the object unchanged.
+const CONDITIONAL_PUT_ATTEMPTS: u32 = 4;
+
+/// See [`S3Store::settle`].
+enum Settled {
+    Ours(ObjectMeta),
+    Lost(Option<Version>),
+    Unchanged(Option<Version>),
 }
 
 impl S3Store {
@@ -367,61 +382,7 @@ impl ObjectStore for S3Store {
     }
 
     async fn put(&self, key: &str, body: PutBody, opts: PutOptions) -> Result<ObjectMeta> {
-        let (s3_body, len) = body_to_s3(body).await?;
-
-        // Multipart only for Overwrite (CreateMultipartUpload has no
-        // conditional header support in the S3 API). Create/Update always
-        // use single-shot PUT.
-        let use_multipart =
-            len > self.multipart_threshold && matches!(opts.mode, PutMode::Overwrite);
-
-        if use_multipart {
-            return self.multipart_put(key, s3_body, len, &opts).await;
-        }
-
-        let mut builder = self
-            .client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .body(s3_body)
-            .content_length(i64::try_from(len).map_err(StoreError::other)?);
-
-        match &opts.mode {
-            PutMode::Overwrite => {}
-            PutMode::Create => {
-                builder = builder.if_none_match("*");
-            }
-            PutMode::Update(v) => {
-                builder = builder.if_match(v.as_str());
-            }
-        }
-
-        if let Some(ct) = opts.content_type {
-            builder = builder.content_type(ct);
-        }
-
-        let result = builder.send().await;
-        match result {
-            Ok(resp) => {
-                let etag = resp.e_tag().map(|s| s.trim_matches('"').to_owned());
-                Ok(ObjectMeta {
-                    key: key.into(),
-                    size: len,
-                    version: Version::new(etag.as_deref().unwrap_or("")),
-                })
-            }
-            Err(e) => {
-                let mut err = classify_put_error(key, &e);
-                // Fill `current` via HEAD if we got a PreconditionFailed.
-                if let StoreError::PreconditionFailed { current: c, .. } = &mut err
-                    && c.is_none()
-                {
-                    *c = self.head(key).await.ok().flatten().map(|m| m.version);
-                }
-                Err(err)
-            }
-        }
+        self.put_settled(key, body, opts).await
     }
 
     async fn delete(&self, key: &str, if_version: Option<Version>) -> Result<()> {
@@ -835,6 +796,147 @@ struct ListState {
 // ---- multipart upload (Overwrite only) ---------------------------------
 
 impl S3Store {
+    /// A conditional PUT whose failure says nothing about its outcome is settled by looking.
+    ///
+    /// A 5xx (or no response at all) on a conditional PUT is ambiguous: the write may have been
+    /// applied with the response lost, or not applied. Hetzner Object Storage answers many
+    /// losing `If-Match`/`If-None-Match` PUTs under contention with `500 UnknownError` instead
+    /// of 412 (97 of 190 in a test, none of which had written). Callers treat anything but 412
+    /// as "unknown" and give up, so for in-memory bodies (manifests, log segments, leases,
+    /// snapshots: every CAS object) the object is re-read and compared byte for byte:
+    ///
+    /// - it holds exactly our bytes: our write landed → `Ok`;
+    /// - our condition can no longer hold (another value under `If-Match`, anything under
+    ///   `If-None-Match: *`, or the object is gone under `If-Match`) → `PreconditionFailed`,
+    ///   which callers already handle (re-read, retry);
+    /// - nothing changed (same version, or still absent): the write did not happen → try again,
+    ///   a bounded number of times, then return the error.
+    ///
+    /// A 412 after an ambiguous attempt is checked the same way: the earlier attempt may be the
+    /// one that won. File bodies (immutable packs) are not re-read here; their caller checks.
+    async fn put_settled(&self, key: &str, body: PutBody, opts: PutOptions) -> Result<ObjectMeta> {
+        let ours = match (&body, &opts.mode) {
+            (PutBody::Bytes(b), PutMode::Create | PutMode::Update(_)) => b.clone(),
+            _ => return self.put_once(key, body, opts).await,
+        };
+        let mut ambiguous = false;
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let err = match self
+                .put_once(key, PutBody::Bytes(ours.clone()), opts.clone())
+                .await
+            {
+                Ok(meta) => return Ok(meta),
+                Err(StoreError::PreconditionFailed { .. }) if ambiguous => {
+                    return match self.settle(key, &ours, &opts.mode).await? {
+                        Settled::Ours(meta) => Ok(meta),
+                        Settled::Lost(current) | Settled::Unchanged(current) => {
+                            Err(StoreError::PreconditionFailed {
+                                key: key.into(),
+                                current,
+                            })
+                        }
+                    };
+                }
+                Err(e) if e.is_retryable() => e,
+                Err(e) => return Err(e),
+            };
+            ambiguous = true;
+            match self.settle(key, &ours, &opts.mode).await {
+                Ok(Settled::Ours(meta)) => {
+                    tracing::warn!(key, error = %err, "conditional put errored but landed");
+                    return Ok(meta);
+                }
+                Ok(Settled::Lost(current)) => {
+                    tracing::debug!(key, error = %err, "conditional put errored and lost");
+                    return Err(StoreError::PreconditionFailed {
+                        key: key.into(),
+                        current,
+                    });
+                }
+                Ok(Settled::Unchanged(_)) | Err(_) if attempt < CONDITIONAL_PUT_ATTEMPTS => {
+                    tokio::time::sleep(Duration::from_millis(50 * u64::from(attempt))).await;
+                }
+                Ok(Settled::Unchanged(_)) | Err(_) => return Err(err),
+            }
+        }
+    }
+
+    /// Where a conditional write of `ours` stands, from the object as it is now.
+    async fn settle(&self, key: &str, ours: &Bytes, mode: &PutMode) -> Result<Settled> {
+        use crate::ObjectStoreExt;
+        let current = self.get_bytes(key).await?;
+        Ok(match (current, mode) {
+            (Some((meta, bytes)), _) if bytes == *ours => Settled::Ours(meta),
+            (Some((meta, _)), PutMode::Update(v)) if meta.version == *v => {
+                Settled::Unchanged(Some(meta.version))
+            }
+            (Some((meta, _)), _) => Settled::Lost(Some(meta.version)),
+            (None, PutMode::Create) => Settled::Unchanged(None),
+            (None, _) => Settled::Lost(None),
+        })
+    }
+
+    /// One PUT, conditions as headers. See [`Self::put_settled`] for what an error means.
+    async fn put_once(&self, key: &str, body: PutBody, opts: PutOptions) -> Result<ObjectMeta> {
+        let (s3_body, len) = body_to_s3(body).await?;
+
+        // Multipart only for Overwrite (CreateMultipartUpload has no
+        // conditional header support in the S3 API). Create/Update always
+        // use single-shot PUT.
+        let use_multipart =
+            len > self.multipart_threshold && matches!(opts.mode, PutMode::Overwrite);
+
+        if use_multipart {
+            return self.multipart_put(key, s3_body, len, &opts).await;
+        }
+
+        let mut builder = self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .body(s3_body)
+            .content_length(i64::try_from(len).map_err(StoreError::other)?);
+
+        match &opts.mode {
+            PutMode::Overwrite => {}
+            PutMode::Create => {
+                builder = builder.if_none_match("*");
+            }
+            PutMode::Update(v) => {
+                builder = builder.if_match(v.as_str());
+            }
+        }
+
+        if let Some(ct) = opts.content_type {
+            builder = builder.content_type(ct);
+        }
+
+        let result = builder.send().await;
+        match result {
+            Ok(resp) => {
+                let etag = resp.e_tag().map(|s| s.trim_matches('"').to_owned());
+                Ok(ObjectMeta {
+                    key: key.into(),
+                    size: len,
+                    version: Version::new(etag.as_deref().unwrap_or("")),
+                })
+            }
+            Err(e) => {
+                let mut err = classify_put_error(key, &e);
+                // Fill `current` via HEAD if we got a PreconditionFailed.
+                if let StoreError::PreconditionFailed { current: c, .. } = &mut err
+                    && c.is_none()
+                {
+                    *c = self.head(key).await.ok().flatten().map(|m| m.version);
+                }
+                Err(err)
+            }
+        }
+    }
+
     async fn multipart_put(
         &self,
         key: &str,
@@ -1139,6 +1241,304 @@ mod tests {
             classify_list_error(&list_error(&client).await),
             StoreError::Other(_)
         ));
+    }
+
+    /// A request the scripted fake received.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        method: String,
+        headers: Vec<(String, String)>,
+    }
+
+    impl Seen {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        }
+    }
+
+    /// One scripted answer: status, extra headers, body.
+    type Reply = (u16, Vec<(&'static str, String)>, Vec<u8>);
+
+    fn s3_error(status: u16, code: &str) -> Reply {
+        let body = format!(
+            "<?xml version=\"1.0\"?><Error><Code>{code}</Code><Message>fake</Message></Error>"
+        );
+        (
+            status,
+            vec![("Content-Type", "application/xml".into())],
+            body.into_bytes(),
+        )
+    }
+
+    fn ok_put(etag: &str) -> Reply {
+        (200, vec![("ETag", format!("\"{etag}\""))], Vec::new())
+    }
+
+    fn ok_get(etag: &str, body: &[u8]) -> Reply {
+        (200, vec![("ETag", format!("\"{etag}\""))], body.to_vec())
+    }
+
+    /// A fake S3 answering requests in order from `script`, recording each one.
+    async fn scripted_s3(
+        script: Vec<Reply>,
+    ) -> (S3Store, std::sync::Arc<std::sync::Mutex<Vec<Seen>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let script = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+            script,
+        )));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (log, script) = (log.clone(), script.clone());
+                tokio::spawn(async move {
+                    // Read the head (and whatever body arrived with it).
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf).into_owned();
+                    let mut lines = head.split("\r\n");
+                    let method = lines
+                        .next()
+                        .unwrap_or("")
+                        .split(' ')
+                        .next()
+                        .unwrap_or("")
+                        .to_owned();
+                    let headers = lines
+                        .take_while(|l| !l.is_empty())
+                        .filter_map(|l| l.split_once(':'))
+                        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+                        .collect();
+                    log.lock().unwrap().push(Seen { method, headers });
+                    let (status, extra, body) = script
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| s3_error(599, "ScriptExhausted"));
+                    let mut resp = format!(
+                        "HTTP/1.1 {status} Fake\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        body.len()
+                    );
+                    for (k, v) in extra {
+                        let _ = std::fmt::Write::write_fmt(&mut resp, format_args!("{k}: {v}\r\n"));
+                    }
+                    resp.push_str("\r\n");
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        let store = S3Store {
+            client: client_for(&format!("http://127.0.0.1:{port}")),
+            bucket: "b".into(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            multipart_threshold: u64::MAX,
+            multipart_part_size: 8 * 1024 * 1024,
+        };
+        (store, seen)
+    }
+
+    fn methods(seen: &std::sync::Mutex<Vec<Seen>>) -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.method.clone())
+            .collect()
+    }
+
+    /// Hetzner Object Storage returns `ETag`s quoted, but honours `If-Match` on PUT only with the
+    /// bare value: the quoted form always fails with 412, even when it is current. Versions are
+    /// stored unquoted and must go out unquoted. Don't "fix" this by quoting.
+    #[tokio::test]
+    async fn conditional_headers_carry_unquoted_etags() {
+        let (store, seen) = scripted_s3(vec![ok_put("v2"), ok_put("v1")]).await;
+        let meta = store
+            .put(
+                "k",
+                PutBody::Bytes(Bytes::from_static(b"x")),
+                PutMode::Update(Version::new("v1")).into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            meta.version,
+            Version::new("v2"),
+            "returned ETag is unquoted"
+        );
+        store
+            .put(
+                "k",
+                PutBody::Bytes(Bytes::from_static(b"x")),
+                PutMode::Create.into(),
+            )
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].header("if-match"), Some("v1"));
+        assert_eq!(seen[1].header("if-none-match"), Some("*"));
+    }
+
+    #[tokio::test]
+    async fn a_500_on_update_that_landed_is_success() {
+        let (store, seen) =
+            scripted_s3(vec![s3_error(500, "UnknownError"), ok_get("v2", b"ours")]).await;
+        let meta = store
+            .put(
+                "k",
+                PutBody::Bytes(Bytes::from_static(b"ours")),
+                PutMode::Update(Version::new("v1")).into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta.version, Version::new("v2"));
+        assert_eq!(methods(&seen), ["PUT", "GET"]);
+    }
+
+    /// The Hetzner contention case: a loser gets 500, someone else's value is there.
+    #[tokio::test]
+    async fn a_500_on_update_that_lost_is_a_failed_precondition() {
+        let (store, seen) =
+            scripted_s3(vec![s3_error(500, "UnknownError"), ok_get("v9", b"theirs")]).await;
+        let err = store
+            .put(
+                "k",
+                PutBody::Bytes(Bytes::from_static(b"ours")),
+                PutMode::Update(Version::new("v1")).into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, StoreError::PreconditionFailed { current: Some(v), .. } if *v == Version::new("v9")),
+            "{err:?}"
+        );
+        assert_eq!(methods(&seen), ["PUT", "GET"]);
+    }
+
+    #[tokio::test]
+    async fn a_500_on_update_that_changed_nothing_is_retried() {
+        let (store, seen) = scripted_s3(vec![
+            s3_error(500, "UnknownError"),
+            ok_get("v1", b"old"),
+            ok_put("v2"),
+        ])
+        .await;
+        store
+            .put(
+                "k",
+                PutBody::Bytes(Bytes::from_static(b"ours")),
+                PutMode::Update(Version::new("v1")).into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(methods(&seen), ["PUT", "GET", "PUT"]);
+    }
+
+    /// The retry gets 412 because the first attempt landed after all.
+    #[tokio::test]
+    async fn a_412_after_an_ambiguous_attempt_is_checked() {
+        let (store, _) = scripted_s3(vec![
+            s3_error(500, "UnknownError"),
+            ok_get("v1", b"old"),
+            s3_error(412, "PreconditionFailed"),
+            ok_get("v2", b""), // the HEAD that fills in `current`
+            ok_get("v2", b"ours"),
+        ])
+        .await;
+        let meta = store
+            .put(
+                "k",
+                PutBody::Bytes(Bytes::from_static(b"ours")),
+                PutMode::Update(Version::new("v1")).into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta.version, Version::new("v2"));
+    }
+
+    #[tokio::test]
+    async fn a_500_on_create_is_settled_by_looking() {
+        // Someone else created it: lost.
+        let (store, _) =
+            scripted_s3(vec![s3_error(500, "UnknownError"), ok_get("t", b"theirs")]).await;
+        let err = store
+            .put(
+                "k",
+                PutBody::Bytes(Bytes::from_static(b"ours")),
+                PutMode::Create.into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::PreconditionFailed { .. }),
+            "{err:?}"
+        );
+        // Still absent: nothing happened, try again.
+        let (store, seen) = scripted_s3(vec![
+            s3_error(500, "UnknownError"),
+            s3_error(404, "NoSuchKey"),
+            ok_put("o"),
+        ])
+        .await;
+        store
+            .put(
+                "k",
+                PutBody::Bytes(Bytes::from_static(b"ours")),
+                PutMode::Create.into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(methods(&seen), ["PUT", "GET", "PUT"]);
+    }
+
+    #[tokio::test]
+    async fn persistent_500s_with_nothing_changed_give_up() {
+        let mut script = Vec::new();
+        for _ in 0..CONDITIONAL_PUT_ATTEMPTS {
+            script.push(s3_error(500, "UnknownError"));
+            script.push(ok_get("v1", b"old"));
+        }
+        let (store, seen) = scripted_s3(script).await;
+        let err = store
+            .put(
+                "k",
+                PutBody::Bytes(Bytes::from_static(b"ours")),
+                PutMode::Update(Version::new("v1")).into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.is_retryable(), "{err:?}");
+        assert_eq!(
+            methods(&seen).iter().filter(|m| *m == "PUT").count(),
+            CONDITIONAL_PUT_ATTEMPTS as usize
+        );
+    }
+
+    /// Unconditional writes are not re-read: a 500 is just an error.
+    #[tokio::test]
+    async fn unconditional_puts_are_not_settled() {
+        let (store, seen) = scripted_s3(vec![s3_error(500, "UnknownError")]).await;
+        let err = store
+            .put(
+                "k",
+                PutBody::Bytes(Bytes::from_static(b"x")),
+                PutMode::Overwrite.into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.is_retryable());
+        assert_eq!(methods(&seen), ["PUT"]);
     }
 
     #[test]
