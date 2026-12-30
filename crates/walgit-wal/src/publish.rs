@@ -254,13 +254,14 @@ pub(crate) async fn read_manifest_fresh(store: &Prefixed) -> Result<Option<Manif
 /// starting at `head_seq + 1` (the head this writer synced to).
 pub(crate) async fn claim_log_slot(
     store: &Prefixed,
+    incarnation: &str,
     head_seq: u64,
     mut encode: impl FnMut(u64) -> bytes::Bytes,
 ) -> Result<ClaimOutcome, WalError> {
     let mut seq = head_seq + 1;
     let mut burned: Vec<(String, walgit_store::Version)> = Vec::new();
     loop {
-        let key = keys::log_segment_key(seq);
+        let key = keys::log_segment_key_in(incarnation, seq);
         let encoded = encode(seq);
         let (mut entries, consumed) = frame::decode_entries(&encoded)
             .map_err(|error| WalError::Corrupt(format!("candidate log: {error}")))?;
@@ -748,10 +749,15 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
         }
         .instrument(span.clone());
 
-        let claim = claim_log_slot(&handle.store, head_seq, |first_seq| {
-            let (entries, _) = build(first_seq);
-            frame::encode_entries(entries.iter())
-        })
+        let claim = claim_log_slot(
+            &handle.store,
+            &manifest.incarnation,
+            head_seq,
+            |first_seq| {
+                let (entries, _) = build(first_seq);
+                frame::encode_entries(entries.iter())
+            },
+        )
         .instrument(span.clone());
         let (pack_result, claim_result) = tokio::join!(pack_uploads, claim);
         if let Err(e) = pack_result {
@@ -983,11 +989,28 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
 /// Send error responses to ALL request senders, then return the error.
 /// Used when the batch fails before the CAS loop (upload, sync, refs).
 fn finish_all_errors(batch: Vec<PublishRequest>, err: WalError) -> Result<(), WalError> {
-    let msg = err.to_string();
     for req in batch {
-        let _ = req.response.send(Err(WalError::Corrupt(msg.clone())));
+        let _ = req.response.send(Err(waiter_error(&err)));
     }
     Err(err)
+}
+
+/// The batch error, for each waiter (`WalError` is not `Clone`), keeping its kind: a transient
+/// store failure must reach the caller as retryable, never as corruption ("repository is
+/// damaged").
+fn waiter_error(err: &WalError) -> WalError {
+    let msg = err.to_string();
+    match err {
+        WalError::Store(e) if e.is_retryable() => {
+            WalError::Store(StoreError::Retryable(anyhow::anyhow!(msg)))
+        }
+        WalError::Retry { attempts } => WalError::Retry {
+            attempts: *attempts,
+        },
+        WalError::NotFound => WalError::NotFound,
+        WalError::Corrupt(m) => WalError::Corrupt(m.clone()),
+        _ => WalError::Store(StoreError::Other(anyhow::anyhow!(msg))),
+    }
 }
 /// Send error responses to valid request senders, then return the error.
 /// Converts the error to a string for each sender since `WalError` is not Clone.
@@ -996,14 +1019,13 @@ fn finish_with_error(
     valid_indices: &[usize],
     err: WalError,
 ) -> Result<(), WalError> {
-    let msg = err.to_string();
     // Every waiter gets an answer: the valid ones the batch error, the
     // rejected ones their per-ref rejection would be lost here — report the
     // batch error too rather than dropping the channel ("publisher dropped
     // response" told the caller nothing).
     let _ = valid_indices;
     for req in batch {
-        let _ = req.response.send(Err(WalError::Corrupt(msg.clone())));
+        let _ = req.response.send(Err(waiter_error(&err)));
     }
     Err(err)
 }
@@ -1165,9 +1187,12 @@ pub(crate) async fn publish_compact_classified(
             settings: None,
         };
 
-        let slot = match claim_log_slot(&handle.store, manifest.head_seq, |seq| {
-            frame::encode_entries(std::iter::once(&make_entry(seq)))
-        })
+        let slot = match claim_log_slot(
+            &handle.store,
+            &manifest.incarnation,
+            manifest.head_seq,
+            |seq| frame::encode_entries(std::iter::once(&make_entry(seq))),
+        )
         .await?
         {
             ClaimOutcome::Claimed(slot) => slot,
@@ -1491,9 +1516,12 @@ pub(crate) async fn publish_settings_impl(
             settings: Some(settings.clone()),
         };
 
-        let slot = match claim_log_slot(&handle.store, manifest.head_seq, |seq| {
-            frame::encode_entries(std::iter::once(&make_entry(seq)))
-        })
+        let slot = match claim_log_slot(
+            &handle.store,
+            &manifest.incarnation,
+            manifest.head_seq,
+            |seq| frame::encode_entries(std::iter::once(&make_entry(seq))),
+        )
         .await?
         {
             ClaimOutcome::Claimed(slot) => slot,
@@ -1633,7 +1661,7 @@ mod claim_tests {
                 ..Default::default()
             }])
         };
-        let ClaimOutcome::Claimed(ours) = claim_log_slot(&store, 0, encode).await? else {
+        let ClaimOutcome::Claimed(ours) = claim_log_slot(&store, "", 0, encode).await? else {
             anyhow::bail!("uncontended claim expected");
         };
         let seg = |key: &str, seq: u64, size: usize| LogSegmentRef {
@@ -1716,11 +1744,11 @@ mod claim_tests {
                 ..Default::default()
             }])
         };
-        let ClaimOutcome::Claimed(first) = claim_log_slot(&store, 0, encode).await? else {
+        let ClaimOutcome::Claimed(first) = claim_log_slot(&store, "", 0, encode).await? else {
             anyhow::bail!("uncontended claim expected");
         };
         drop_own_slot(&store, &first).await;
-        let ClaimOutcome::Claimed(second) = claim_log_slot(&store, 0, encode).await? else {
+        let ClaimOutcome::Claimed(second) = claim_log_slot(&store, "", 0, encode).await? else {
             anyhow::bail!("uncontended recreated claim expected");
         };
         assert_ne!(

@@ -52,6 +52,15 @@ pub mod keys {
     pub fn log_segment_key(first_seq: u64) -> String {
         format!("{LOG_DIR}{first_seq:016x}.pb")
     }
+    /// The log segment key of a repository incarnation: `log/<incarnation>/<first_seq:016x>.pb`,
+    /// or [`log_segment_key`] for repositories created before incarnations (empty id).
+    pub fn log_segment_key_in(incarnation: &str, first_seq: u64) -> String {
+        if incarnation.is_empty() {
+            log_segment_key(first_seq)
+        } else {
+            format!("{LOG_DIR}{incarnation}/{first_seq:016x}.pb")
+        }
+    }
     pub fn pack_key(checksum_hex: &str) -> String {
         format!("{WAL_DIR}{checksum_hex}.pack")
     }

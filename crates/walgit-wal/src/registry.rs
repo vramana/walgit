@@ -103,16 +103,25 @@ impl Registry {
 
         crate::validate_manifest(&manifest)?;
 
-        // Open or init local repo (LocalRepo joins owner/name.git onto the root).
-        let local = if let Some(l) = LocalRepo::open(&self.cache_root, id)? {
-            l
-        } else {
-            let format = parse_object_format(&manifest.object_format);
-            LocalRepo::init(&self.cache_root, id, format)?
+        // Open or init local repo (LocalRepo joins owner/name.git onto the root). A local copy
+        // made for another incarnation of this path (the repository was removed and created
+        // again, here or on another instance) is not this repository's: start over.
+        let format = parse_object_format(&manifest.object_format);
+        let local = match LocalRepo::open(&self.cache_root, id)? {
+            Some(l) if load_state(l.path()).incarnation == manifest.incarnation => l,
+            Some(l) => {
+                tracing::warn!(repo = %id, "local copy belongs to an earlier repository at this path; discarding it");
+                let dir = l.path().to_path_buf();
+                drop(l);
+                discard_local_dir(&dir)?;
+                LocalRepo::init(&self.cache_root, id, format)?
+            }
+            None => LocalRepo::init(&self.cache_root, id, format)?,
         };
 
         // Load state
         let mut state = load_state(local.path());
+        state.incarnation.clone_from(&manifest.incarnation);
         // A persisted readiness counter is not evidence that inherited files
         // are intact. Reconcile nonempty inventories once after process open.
         state.packs_revision = 0;
@@ -183,13 +192,14 @@ impl Registry {
                 None => break,
             }
         }
-        let local_dir = id.local_dir(&self.cache_root);
-        if local_dir.exists() {
-            tokio::fs::remove_dir_all(&local_dir)
-                .await
-                .map_err(WalError::Io)?;
-        }
+        discard_local_dir(&id.local_dir(&self.cache_root))?;
         Ok(())
+    }
+
+    /// Forget the cached handle of `id` (the repository was removed or recreated elsewhere):
+    /// the next `open` reads the manifest again and checks the local copy's incarnation.
+    pub fn forget(&self, id: &RepoId) {
+        self.repos.remove(id);
     }
 
     /// CAS-create manifest.pb (`PutMode::Create`). Err(AlreadyExists) on 412.
@@ -211,6 +221,7 @@ impl Registry {
         let prefixed = Prefixed::new(self.store.clone(), prefix);
 
         // Create manifest with PutMode::Create
+        let incarnation = uuid::Uuid::new_v4().simple().to_string();
         let manifest = Manifest {
             format_version: WAL_FORMAT_VERSION,
             repo: id.to_string(),
@@ -225,10 +236,11 @@ impl Registry {
             revision: 1,
             settings: None,
             retired_packs: Vec::new(),
+            incarnation: incarnation.clone(),
         };
 
         let buf = manifest.encode_to_vec();
-        match prefixed
+        let created = match prefixed
             .put(
                 keys::MANIFEST,
                 PutBody::Bytes(bytes::Bytes::from(buf)),
@@ -236,14 +248,34 @@ impl Registry {
             )
             .await
         {
+            // A 412 may be our own create, landed with its response lost (a retried request
+            // then finds the object present): the incarnation says whose manifest it is.
+            Err(StoreError::PreconditionFailed { .. }) => {
+                match get_message::<Manifest>(&prefixed, keys::MANIFEST).await {
+                    Ok(Some((meta, m))) if m.incarnation == incarnation => {
+                        tracing::warn!(repo = %id, "manifest create answered 412 but the manifest is ours");
+                        Ok(meta)
+                    }
+                    _ => Err(StoreError::PreconditionFailed {
+                        key: keys::MANIFEST.into(),
+                        current: None,
+                    }),
+                }
+            }
+            other => other,
+        };
+        match created {
             Ok(meta) => {
-                // Init local repo
+                // Init local repo. Whatever is on disk at this path belongs to an earlier
+                // repository (a removal that never got to the local copy): never reuse it.
+                discard_local_dir(&id.local_dir(&self.cache_root))?;
                 let local = LocalRepo::init(&self.cache_root, id, format)?;
 
                 let state = RepoState {
                     manifest_version: Some(meta.version.as_str().to_string()),
                     revision: manifest.revision,
                     packs_revision: manifest.revision,
+                    incarnation,
                     ..Default::default()
                 };
                 save_state(local.path(), &state)?;
@@ -512,4 +544,16 @@ fn disk_usage(path: &std::path::Path) -> Option<(u64, u64)> {
     let total = st.f_blocks as u64 * st.f_frsize as u64;
     let avail = st.f_bavail as u64 * st.f_frsize as u64;
     Some((total.saturating_sub(avail), total))
+}
+
+/// Remove a local copy: renamed aside first (atomic), so a crash mid-removal never leaves a
+/// half-deleted directory where a repository is expected; then deleted.
+fn discard_local_dir(dir: &std::path::Path) -> Result<(), WalError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let aside = dir.with_extension(format!("discarded-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::rename(dir, &aside)?;
+    std::fs::remove_dir_all(&aside)?;
+    Ok(())
 }

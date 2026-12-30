@@ -30,6 +30,10 @@ pub struct RepoState {
     /// an object faulter). Counted as "installed" by the pack reconciler.
     #[serde(default)]
     pub remote_served: Vec<String>,
+    /// The manifest `incarnation` this local copy was made for. A copy whose id differs from
+    /// the manifest's belongs to an earlier repository at the same path and is discarded.
+    #[serde(default)]
+    pub incarnation: String,
 }
 
 impl RepoState {

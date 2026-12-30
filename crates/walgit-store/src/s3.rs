@@ -71,6 +71,37 @@ pub struct S3Store {
     multipart_part_size: u64,
 }
 
+/// Deadlines on every request, as the GCS client has: an S3 endpoint that accepts a request and
+/// never answers must not hang a push (and every later push to that repository). A timed-out
+/// request is `Retryable`, which for a conditional PUT means "settle by re-reading".
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const META_DEADLINE: Duration = Duration::from_secs(30);
+const READ_OPEN_DEADLINE: Duration = Duration::from_mins(1);
+/// Between two chunks of a streaming body (not the whole stream).
+const READ_IDLE_TIMEOUT: Duration = Duration::from_mins(1);
+const PUT_MIN_DEADLINE: Duration = Duration::from_secs(30);
+/// Uploads get this many bytes per second on top of `PUT_MIN_DEADLINE` (a 1 MiB/s floor).
+const PUT_BYTES_PER_SEC: u64 = 1024 * 1024;
+
+fn put_deadline(bytes: u64) -> Duration {
+    PUT_MIN_DEADLINE + Duration::from_secs(bytes / PUT_BYTES_PER_SEC)
+}
+
+/// `fut`, or a `Retryable` error once `deadline` passes.
+async fn within<T>(
+    deadline: Duration,
+    what: &str,
+    key: &str,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    match tokio::time::timeout(deadline, fut).await {
+        Ok(r) => r,
+        Err(_) => Err(StoreError::Retryable(anyhow::anyhow!(
+            "s3 {what} {key}: no answer within {deadline:?}"
+        ))),
+    }
+}
+
 /// Attempts of a conditional PUT whose errors left the object unchanged.
 const CONDITIONAL_PUT_ATTEMPTS: u32 = 4;
 
@@ -102,7 +133,10 @@ impl S3Store {
             std::env::var("AWS_SESSION_TOKEN").ok(),
         );
         let client = production_client(cfg, creds);
-        let http = reqwest::Client::builder().build()?;
+        let http = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_IDLE_TIMEOUT)
+            .build()?;
 
         Ok(S3Store {
             client,
@@ -146,9 +180,12 @@ impl S3Store {
             req = req.header(name, value);
         }
 
-        req.send()
-            .await
-            .map_err(|e| StoreError::retryable(anyhow::anyhow!("s3 get http: {e}")))
+        match tokio::time::timeout(READ_OPEN_DEADLINE, req.send()).await {
+            Ok(r) => r.map_err(|e| StoreError::retryable(anyhow::anyhow!("s3 get http: {e}"))),
+            Err(_) => Err(StoreError::Retryable(anyhow::anyhow!(
+                "s3 get {key}: no answer within {READ_OPEN_DEADLINE:?}"
+            ))),
+        }
     }
 
     fn get_result_from_response(key: &str, resp: reqwest::Response) -> Result<GetResult> {
@@ -339,85 +376,91 @@ impl ObjectStore for S3Store {
     }
 
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>> {
-        let resp = self
-            .client
-            .head_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .send()
-            .await;
+        within(META_DEADLINE, "head", key, async move {
+            let resp = self
+                .client
+                .head_object()
+                .bucket(&self.bucket)
+                .key(key)
+                .send()
+                .await;
 
-        match resp {
-            Ok(out) => {
-                let etag = out.e_tag().map(|s| s.trim_matches('"').to_owned());
-                let size =
-                    u64::try_from(out.content_length().unwrap_or(0)).map_err(StoreError::other)?;
-                Ok(Some(ObjectMeta {
-                    key: key.into(),
-                    size,
-                    version: Version::new(etag.as_deref().unwrap_or("")),
-                }))
-            }
-            Err(err) => {
-                if let Some(aws_sdk_s3::operation::head_object::HeadObjectError::NotFound(_)) =
-                    err.as_service_error()
-                {
-                    return Ok(None);
+            match resp {
+                Ok(out) => {
+                    let etag = out.e_tag().map(|s| s.trim_matches('"').to_owned());
+                    let size = u64::try_from(out.content_length().unwrap_or(0))
+                        .map_err(StoreError::other)?;
+                    Ok(Some(ObjectMeta {
+                        key: key.into(),
+                        size,
+                        version: Version::new(etag.as_deref().unwrap_or("")),
+                    }))
                 }
-                Err(classify_error("s3 head error", &err))
+                Err(err) => {
+                    if let Some(aws_sdk_s3::operation::head_object::HeadObjectError::NotFound(_)) =
+                        err.as_service_error()
+                    {
+                        return Ok(None);
+                    }
+                    Err(classify_error("s3 head error", &err))
+                }
             }
-        }
+        })
+        .await
     }
 
     async fn put(&self, key: &str, body: PutBody, opts: PutOptions) -> Result<ObjectMeta> {
-        self.put_settled(key, body, opts).await
+        Box::pin(self.put_settled(key, body, opts)).await
     }
 
     async fn delete(&self, key: &str, if_version: Option<Version>) -> Result<()> {
-        if let Some(want) = &if_version {
-            // S3 has no conditional delete: emulate via HEAD + compare + DELETE.
-            // RACE: a concurrent writer could replace the object between HEAD
-            // and DELETE. Acceptable for walgit's lease-guarded semantics.
-            let head = self.head(key).await?;
-            match head {
-                None => return Err(StoreError::NotFound { key: key.into() }),
-                Some(meta) if &meta.version != want => {
-                    return Err(StoreError::PreconditionFailed {
-                        key: key.into(),
-                        current: Some(meta.version),
-                    });
-                }
-                _ => {}
-            }
-        }
-
-        let resp = self
-            .client
-            .delete_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .send()
-            .await;
-
-        match resp {
-            Ok(_) => Ok(()),
-            Err(err) => {
-                // S3 DeleteObject is idempotent: deleting a non-existent key
-                // returns Ok, not an error. If we get here, it's a real error.
-                // For unconditional deletes we treat any error as transient.
-                if if_version.is_none() {
-                    // Unconditional delete — be lenient (idempotent on S3/rustfs).
-                    let err_str = err.to_string();
-                    if err_str.contains("404")
-                        || err_str.contains("NoSuchKey")
-                        || err_str.contains("not found")
-                    {
-                        return Ok(());
+        within(META_DEADLINE, "delete", key, async move {
+            if let Some(want) = &if_version {
+                // S3 has no conditional delete: emulate via HEAD + compare + DELETE.
+                // RACE: a concurrent writer could replace the object between HEAD
+                // and DELETE. Acceptable for walgit's lease-guarded semantics.
+                let head = self.head(key).await?;
+                match head {
+                    None => return Err(StoreError::NotFound { key: key.into() }),
+                    Some(meta) if &meta.version != want => {
+                        return Err(StoreError::PreconditionFailed {
+                            key: key.into(),
+                            current: Some(meta.version),
+                        });
                     }
+                    _ => {}
                 }
-                Err(classify_error("s3 delete error", &err))
             }
-        }
+
+            let resp = self
+                .client
+                .delete_object()
+                .bucket(&self.bucket)
+                .key(key)
+                .send()
+                .await;
+
+            match resp {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    // S3 DeleteObject is idempotent: deleting a non-existent key
+                    // returns Ok, not an error. If we get here, it's a real error.
+                    // For unconditional deletes we treat any error as transient.
+                    if if_version.is_none() {
+                        // Unconditional delete — be lenient (idempotent on S3/rustfs).
+                        let err_str = err.to_string();
+                        if err_str.contains("404")
+                            || err_str.contains("NoSuchKey")
+                            || err_str.contains("not found")
+                        {
+                            return Ok(());
+                        }
+                    }
+                    Err(classify_error("s3 delete error", &err))
+                }
+            }
+        })
+        .await
     }
 
     fn list(
@@ -465,7 +508,13 @@ impl ObjectStore for S3Store {
                     builder = builder.continuation_token(ct);
                 }
 
-                match builder.send().await {
+                let Ok(page) = tokio::time::timeout(META_DEADLINE, builder.send()).await else {
+                    let e = StoreError::Retryable(anyhow::anyhow!(
+                        "s3 list: no answer within {META_DEADLINE:?}"
+                    ));
+                    return Some((Err(e), state));
+                };
+                match page {
                     Ok(resp) => {
                         let items: Vec<Result<ObjectMeta>> = resp
                             .contents()
@@ -501,40 +550,43 @@ impl ObjectStore for S3Store {
     }
 
     async fn list_prefixes(&self, prefix: &str) -> Result<Vec<String>> {
-        let mut out = Vec::new();
-        let mut continuation_token: Option<String> = None;
-        loop {
-            let mut builder = self
-                .client
-                .list_objects_v2()
-                .bucket(&self.bucket)
-                .prefix(prefix)
-                .delimiter("/")
-                .max_keys(1000);
-            if let Some(ct) = &continuation_token {
-                builder = builder.continuation_token(ct);
+        within(META_DEADLINE, "list", prefix, async move {
+            let mut out = Vec::new();
+            let mut continuation_token: Option<String> = None;
+            loop {
+                let mut builder = self
+                    .client
+                    .list_objects_v2()
+                    .bucket(&self.bucket)
+                    .prefix(prefix)
+                    .delimiter("/")
+                    .max_keys(1000);
+                if let Some(ct) = &continuation_token {
+                    builder = builder.continuation_token(ct);
+                }
+                let resp = builder.send().await.map_err(|e| classify_list_error(&e))?;
+                out.extend(
+                    resp.common_prefixes()
+                        .iter()
+                        .filter_map(|p| p.prefix().map(str::to_owned)),
+                );
+                continuation_token = resp
+                    .is_truncated()
+                    .unwrap_or(false)
+                    .then(|| {
+                        resp.next_continuation_token()
+                            .map(std::borrow::ToOwned::to_owned)
+                    })
+                    .flatten();
+                if continuation_token.is_none() {
+                    break;
+                }
             }
-            let resp = builder.send().await.map_err(|e| classify_list_error(&e))?;
-            out.extend(
-                resp.common_prefixes()
-                    .iter()
-                    .filter_map(|p| p.prefix().map(str::to_owned)),
-            );
-            continuation_token = resp
-                .is_truncated()
-                .unwrap_or(false)
-                .then(|| {
-                    resp.next_continuation_token()
-                        .map(std::borrow::ToOwned::to_owned)
-                })
-                .flatten();
-            if continuation_token.is_none() {
-                break;
-            }
-        }
-        out.sort();
-        out.dedup();
-        Ok(out)
+            out.sort();
+            out.dedup();
+            Ok(out)
+        })
+        .await
     }
 
     /// A presigned GET (1 h): the edge needs no credentials and `Range` stays free (unsigned).
@@ -868,76 +920,89 @@ impl S3Store {
 
     /// One PUT, conditions as headers. See [`Self::put_settled`] for what an error means.
     async fn put_once(&self, key: &str, body: PutBody, opts: PutOptions) -> Result<ObjectMeta> {
-        let (s3_body, len) = body_to_s3(body).await?;
-
-        // Multipart only for Overwrite (CreateMultipartUpload has no
-        // conditional header support in the S3 API). Create/Update always
-        // use single-shot PUT.
-        let use_multipart =
-            len > self.multipart_threshold && matches!(opts.mode, PutMode::Overwrite);
-
-        if use_multipart {
-            return self.multipart_put(key, s3_body, len, &opts).await;
-        }
-
-        let mut builder = self
-            .client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .body(s3_body)
-            .content_length(i64::try_from(len).map_err(StoreError::other)?);
-
-        match &opts.mode {
-            PutMode::Overwrite => {}
-            PutMode::Create => {
-                builder = builder.if_none_match("*");
-            }
-            PutMode::Update(v) => {
-                builder = builder.if_match(v.as_str());
-            }
-        }
-
-        if let Some(ct) = opts.content_type {
-            builder = builder.content_type(ct);
-        }
-
-        let result = if matches!(opts.mode, PutMode::Overwrite) {
-            builder.send().await
-        } else {
-            // Never let the SDK retry a conditional PUT: a retry after a lost response sees our
-            // own write as a failed precondition (`If-Match` no longer current, the object now
-            // exists), and the caller would take a landed write for a lost one. Ambiguous
-            // failures surface here and are settled by re-reading (`put_settled`).
-            builder
-                .customize()
-                .config_override(
-                    aws_sdk_s3::config::Builder::default()
-                        .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled()),
-                )
-                .send()
-                .await
+        let size_hint = match &body {
+            PutBody::Bytes(b) => b.len() as u64,
+            PutBody::File(p) => tokio::fs::metadata(p).await.map_or(0, |m| m.len()),
+            PutBody::Stream { len, .. } => *len,
         };
-        match result {
-            Ok(resp) => {
-                let etag = resp.e_tag().map(|s| s.trim_matches('"').to_owned());
-                Ok(ObjectMeta {
-                    key: key.into(),
-                    size: len,
-                    version: Version::new(etag.as_deref().unwrap_or("")),
-                })
-            }
-            Err(e) => {
-                let mut err = classify_put_error(key, &e);
-                // Fill `current` via HEAD if we got a PreconditionFailed.
-                if let StoreError::PreconditionFailed { current: c, .. } = &mut err
-                    && c.is_none()
-                {
-                    *c = self.head(key).await.ok().flatten().map(|m| m.version);
+        within(
+            put_deadline(size_hint),
+            "put",
+            key,
+            Box::pin(async move {
+                let (s3_body, len) = body_to_s3(body).await?;
+
+                // Multipart only for Overwrite (CreateMultipartUpload has no
+                // conditional header support in the S3 API). Create/Update always
+                // use single-shot PUT.
+                let use_multipart =
+                    len > self.multipart_threshold && matches!(opts.mode, PutMode::Overwrite);
+
+                if use_multipart {
+                    return self.multipart_put(key, s3_body, len, &opts).await;
                 }
-                Err(err)
-            }
-        }
+
+                let mut builder = self
+                    .client
+                    .put_object()
+                    .bucket(&self.bucket)
+                    .key(key)
+                    .body(s3_body)
+                    .content_length(i64::try_from(len).map_err(StoreError::other)?);
+
+                match &opts.mode {
+                    PutMode::Overwrite => {}
+                    PutMode::Create => {
+                        builder = builder.if_none_match("*");
+                    }
+                    PutMode::Update(v) => {
+                        builder = builder.if_match(v.as_str());
+                    }
+                }
+
+                if let Some(ct) = opts.content_type {
+                    builder = builder.content_type(ct);
+                }
+
+                let result = if matches!(opts.mode, PutMode::Overwrite) {
+                    builder.send().await
+                } else {
+                    // Never let the SDK retry a conditional PUT: a retry after a lost response sees our
+                    // own write as a failed precondition (`If-Match` no longer current, the object now
+                    // exists), and the caller would take a landed write for a lost one. Ambiguous
+                    // failures surface here and are settled by re-reading (`put_settled`).
+                    builder
+                        .customize()
+                        .config_override(
+                            aws_sdk_s3::config::Builder::default()
+                                .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled()),
+                        )
+                        .send()
+                        .await
+                };
+                match result {
+                    Ok(resp) => {
+                        let etag = resp.e_tag().map(|s| s.trim_matches('"').to_owned());
+                        Ok(ObjectMeta {
+                            key: key.into(),
+                            size: len,
+                            version: Version::new(etag.as_deref().unwrap_or("")),
+                        })
+                    }
+                    Err(e) => {
+                        let mut err = classify_put_error(key, &e);
+                        // Fill `current` via HEAD if we got a PreconditionFailed.
+                        if let StoreError::PreconditionFailed { current: c, .. } = &mut err
+                            && c.is_none()
+                        {
+                            *c = self.head(key).await.ok().flatten().map(|m| m.version);
+                        }
+                        Err(err)
+                    }
+                }
+            }),
+        )
+        .await
     }
 
     async fn multipart_put(
@@ -1090,6 +1155,11 @@ fn production_client(cfg: &walgit_config::StoreConfig, creds: Credentials) -> S3
         .region(region)
         .credentials_provider(creds)
         .force_path_style(cfg.s3.force_path_style)
+        .timeout_config(
+            aws_sdk_s3::config::timeout::TimeoutConfig::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .build(),
+        )
         .behavior_version_latest();
     if !cfg.s3.endpoint.is_empty() {
         s3_config = s3_config.endpoint_url(&cfg.s3.endpoint);
@@ -1431,6 +1501,53 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(methods(&seen), ["PUT", "PUT"]);
+    }
+
+    /// An endpoint that accepts requests and never answers: every call ends with a retryable
+    /// error at its deadline instead of hanging (a push waited over 200 s on one). A conditional
+    /// PUT that times out is ambiguous and goes through the re-read, which times out too.
+    #[tokio::test(start_paused = true)]
+    async fn requests_to_a_silent_endpoint_time_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock); // read nothing, answer nothing
+            }
+        });
+        let mut cfg = walgit_config::StoreConfig::default();
+        cfg.s3.endpoint = format!("http://127.0.0.1:{port}");
+        cfg.s3.region = "us-east-1".into();
+        cfg.s3.force_path_style = true;
+        let store = S3Store {
+            client: production_client(&cfg, static_credentials("test", "test", None)),
+            bucket: "b".into(),
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(READ_IDLE_TIMEOUT)
+                .build()
+                .unwrap(),
+            multipart_threshold: u64::MAX,
+            multipart_part_size: 8 * 1024 * 1024,
+        };
+        let put = store
+            .put(
+                "k",
+                PutBody::Bytes(Bytes::from_static(b"x")),
+                PutMode::Update(Version::new("v1")).into(),
+            )
+            .await;
+        assert!(matches!(&put, Err(e) if e.is_retryable()), "{put:?}");
+        let head = store.head("k").await;
+        assert!(matches!(&head, Err(e) if e.is_retryable()), "{head:?}");
+        let get = store.get("k", GetOptions::default()).await;
+        assert!(
+            matches!(&get, Err(e) if e.is_retryable()),
+            "{:?}",
+            get.err()
+        );
     }
 
     /// Hetzner Object Storage returns `ETag`s quoted, but honours `If-Match` on PUT only with the

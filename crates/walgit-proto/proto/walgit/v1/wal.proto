@@ -59,6 +59,12 @@ message Manifest {
   RepoSettings settings = 12;
   // Exact committed download history; no time or count expiry.
   repeated RetiredPack retired_packs = 13;
+  // Random id made when the repository is created, never changed. A local copy belongs to
+  // the incarnation recorded with it: one made for an earlier repository at the same path
+  // (removed, then created again) is discarded. Log segment keys carry it, so leftovers of
+  // an interrupted removal never collide with the new repository's log. Empty in manifests
+  // written before it existed.
+  string incarnation = 14;
 }
 
 // D24: per-repository settings — a TOML document restricted to the sections a

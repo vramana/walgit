@@ -439,24 +439,32 @@ pub(crate) async fn download_object(
                         return Err(WalError::Corrupt(format!("unexpected 304 for {key}")));
                     }
                 };
-                let bytes = walgit_store::util::collect(
-                    body,
-                    usize::try_from(end - start).map_err(|e| WalError::Corrupt(e.to_string()))?,
-                )
-                .await?;
-                if bytes.len() as u64 != end - start {
+                // Written as it arrives: collecting each range first held PAR × CHUNK
+                // (512 MiB) in memory while a big pack downloaded.
+                let mut body = body;
+                let mut at = start;
+                while let Some(chunk) = body.next().await {
+                    let chunk = chunk?;
+                    let n = chunk.len() as u64;
+                    if at + n > end {
+                        return Err(WalError::Corrupt(format!(
+                            "long range read for {key}: {start}..{end} got more"
+                        )));
+                    }
+                    let f = file.clone();
+                    let offset = at;
+                    tokio::task::spawn_blocking(move || f.write_all_at(&chunk, offset))
+                        .await
+                        .map_err(|e| WalError::Corrupt(format!("write task failed: {e}")))??;
+                    at += n;
+                    report(n);
+                }
+                if at != end {
                     return Err(WalError::Corrupt(format!(
-                        "short range read for {key}: {}..{} got {}",
-                        start,
-                        end,
-                        bytes.len()
+                        "short range read for {key}: {start}..{end} got {}",
+                        at - start
                     )));
                 }
-                let n = bytes.len() as u64;
-                tokio::task::spawn_blocking(move || file.write_all_at(&bytes, start))
-                    .await
-                    .map_err(|e| WalError::Corrupt(format!("write task failed: {e}")))??;
-                report(n);
                 Ok::<(), WalError>(())
             }
         })

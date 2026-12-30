@@ -840,6 +840,13 @@ impl RepoHandle {
                 // (a concurrency regression test; the next request's conditional GET then
                 // repaired it). The revision increments on every manifest write.
                 let cur = self.manifest();
+                if manifest.incarnation != cur.incarnation {
+                    // Removed and created again (here through another handle, or on another
+                    // instance): this handle and its local copy describe a repository that no
+                    // longer exists. The registry must reopen.
+                    tracing::warn!(repo = %self.id, "repository was recreated; this handle is stale");
+                    return Err(WalError::NotFound);
+                }
                 let initialised = self.manifest_version.lock().is_some();
                 if manifest.revision < cur.revision {
                     tracing::debug!(repo = %self.id, read_rev = manifest.revision, held_rev = cur.revision, "stale manifest read ignored (a local publish is ahead)");
