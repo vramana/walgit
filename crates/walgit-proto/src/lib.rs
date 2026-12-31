@@ -61,6 +61,17 @@ pub mod keys {
             format!("{LOG_DIR}{incarnation}/{first_seq:016x}.pb")
         }
     }
+    /// A log segment key unique to one write attempt:
+    /// `log/[<incarnation>/]<first_seq:016x>-<attempt>.pb`. The manifest records the key, so
+    /// readers never derive it; and no other writer can ever own it, so deleting it after a
+    /// lost CAS can never remove someone else's segment.
+    pub fn log_segment_attempt_key(incarnation: &str, first_seq: u64, attempt: &str) -> String {
+        if incarnation.is_empty() {
+            format!("{LOG_DIR}{first_seq:016x}-{attempt}.pb")
+        } else {
+            format!("{LOG_DIR}{incarnation}/{first_seq:016x}-{attempt}.pb")
+        }
+    }
     pub fn pack_key(checksum_hex: &str) -> String {
         format!("{WAL_DIR}{checksum_hex}.pack")
     }

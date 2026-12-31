@@ -840,7 +840,7 @@ impl RepoHandle {
                 // (a concurrency regression test; the next request's conditional GET then
                 // repaired it). The revision increments on every manifest write.
                 let cur = self.manifest();
-                if manifest.incarnation != cur.incarnation {
+                if manifest.removed || manifest.incarnation != cur.incarnation {
                     // Removed and created again (here through another handle, or on another
                     // instance): this handle and its local copy describe a repository that no
                     // longer exists. The registry must reopen.

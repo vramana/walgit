@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::error::WalError;
-use crate::store_proto::{get_message, get_message_if_changed};
+use crate::store_proto::get_message;
 use tracing::Instrument;
 use walgit_git::LocalRepo;
 use walgit_proto::keys;
@@ -92,13 +92,24 @@ pub(crate) async fn freshness_check(
     known: Option<&Version>,
 ) -> Result<SyncOutcome, WalError> {
     let outcome = match known {
-        Some(v) => match get_message_if_changed::<Manifest>(store, keys::MANIFEST, v).await? {
-            None => Ok(SyncOutcome::Unchanged),
-            Some((meta, manifest)) => Ok(SyncOutcome::Changed {
-                meta_version: meta.version,
-                manifest: std::sync::Arc::new(manifest),
-            }),
-        },
+        // A manifest that is gone is not "unchanged": the repository was removed (by an older
+        // walgit that still deleted manifests); the handle must be dropped, never kept.
+        Some(v) => {
+            match walgit_store::ObjectStoreExt::get_if_changed(store, keys::MANIFEST, v).await {
+                Ok(None) => Ok(SyncOutcome::Unchanged),
+                Ok(Some((meta, bytes))) => {
+                    use prost::Message as _;
+                    let manifest = Manifest::decode(bytes)
+                        .map_err(|e| WalError::Corrupt(format!("manifest decode: {e}")))?;
+                    Ok(SyncOutcome::Changed {
+                        meta_version: meta.version,
+                        manifest: std::sync::Arc::new(manifest),
+                    })
+                }
+                Err(walgit_store::StoreError::NotFound { .. }) => Err(WalError::NotFound),
+                Err(e) => Err(e.into()),
+            }
+        }
         None => match get_message::<Manifest>(store, keys::MANIFEST).await? {
             None => Err(WalError::NotFound),
             Some((meta, manifest)) => Ok(SyncOutcome::Changed {

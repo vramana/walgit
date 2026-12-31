@@ -73,6 +73,10 @@ message Manifest {
   // The creator clears it with one CAS once the repository is complete, so a create that
   // fails or is cancelled is never seen half done. A later create takes such a manifest over.
   bool pending_create = 16;
+  // The repository was removed (a tombstone). Readers treat it as absent; a later create takes
+  // it over with a conditional PUT. A manifest is never DELETEd: S3 has no conditional delete,
+  // and a late DELETE could remove a newer repository's manifest.
+  bool removed = 17;
 }
 
 // D24: per-repository settings — a TOML document restricted to the sections a

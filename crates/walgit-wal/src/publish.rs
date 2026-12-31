@@ -261,7 +261,14 @@ pub(crate) async fn claim_log_slot(
     let mut seq = head_seq + 1;
     let mut burned: Vec<(String, walgit_store::Version)> = Vec::new();
     loop {
-        let key = keys::log_segment_key_in(incarnation, seq);
+        // Unique per attempt: no other writer can ever own this key, so a delete of it that
+        // reaches the bucket late can never remove someone else's segment. Contention at a seq
+        // is decided by the manifest CAS alone.
+        let key = keys::log_segment_attempt_key(
+            incarnation,
+            seq,
+            &uuid::Uuid::new_v4().simple().to_string(),
+        );
         let encoded = encode(seq);
         let (mut entries, consumed) = frame::decode_entries(&encoded)
             .map_err(|error| WalError::Corrupt(format!("candidate log: {error}")))?;

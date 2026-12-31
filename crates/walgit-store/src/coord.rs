@@ -123,7 +123,8 @@ where
 }
 
 /// Read a protobuf object only if its version changed since `known`.
-/// `Ok(None)` if unchanged or absent.
+/// `Ok(None)` if unchanged; `NotFound` if it is gone (absent is not "unchanged": a caller
+/// holding a known version must learn that the object was removed).
 pub async fn get_message_if_changed<T>(
     store: &dyn ObjectStore,
     key: &str,
@@ -133,7 +134,7 @@ where
     T: prost::Message + Default,
 {
     match store.get_if_changed(key, known).await {
-        Err(StoreError::NotFound { .. }) | Ok(None) => Ok(None),
+        Ok(None) => Ok(None),
         Err(e) => Err(CoordError::Store(e)),
         Ok(Some((meta, bytes))) => {
             let msg = T::decode(bytes)?;
@@ -640,11 +641,13 @@ mod tests {
         let store = dyn_store();
         let key = "catalog.pb";
 
-        // Absent => None.
-        let res = get_message_if_changed::<RepoCatalog>(store.as_ref(), key, &Version::new("0"))
-            .await
-            .unwrap();
-        assert!(res.is_none());
+        // Absent => NotFound (never "unchanged").
+        let res =
+            get_message_if_changed::<RepoCatalog>(store.as_ref(), key, &Version::new("0")).await;
+        assert!(matches!(
+            res,
+            Err(CoordError::Store(StoreError::NotFound { .. }))
+        ));
 
         // Create.
         let (meta, _) = cas_update::<RepoCatalog, _>(store.as_ref(), key, 10, |current| {

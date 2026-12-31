@@ -113,6 +113,9 @@ impl Registry {
         };
 
         crate::validate_manifest(&manifest)?;
+        if manifest.removed {
+            return Err(WalError::NotFound);
+        }
         if manifest.pending_create && !pending_ok {
             // Being created (or a create that never finished): not a repository yet.
             return Err(WalError::NotFound);
@@ -138,6 +141,7 @@ impl Registry {
         // Load state
         let mut state = load_state(local.path());
         state.incarnation.clone_from(&manifest.incarnation);
+        drop_unreferenced(&local, &manifest, &state);
         // A persisted readiness counter is not evidence that inherited files
         // are intact. Reconcile nonempty inventories once after process open.
         state.packs_revision = 0;
@@ -184,32 +188,88 @@ impl Registry {
     /// Other instances notice on their next freshness check (manifest GET -> 404).
     pub async fn delete(&self, id: &RepoId) -> Result<(), WalError> {
         let root = Prefixed::new(self.store.clone(), id.store_prefix());
-        // Presence, not contents: a repository whose manifest does not decode must still be
-        // removable.
-        let Some(meta) = root.head(keys::MANIFEST).await? else {
-            return Err(WalError::NotFound);
-        };
-        // What to remove after the manifest: this incarnation's subtree (layout 1), or the
-        // flat objects of an older repository, never another incarnation's `i/` subtree.
-        let manifest = get_message::<Manifest>(&root, keys::MANIFEST)
-            .await
-            .ok()
-            .flatten()
-            .map(|(_, m)| m);
-        // Drop the handle first so no request on this instance publishes into a
-        // prefix that is being removed; in-flight requests hold their own Arc.
-        self.repos.remove(id);
-        self.invalidate_listing();
-        // Manifest first: it is the linearization point, so the repo disappears
-        // atomically for readers; remaining objects are unreferenced garbage. Conditional on
-        // the version we looked at: a manifest another create put there since is not ours.
-        match root.delete(keys::MANIFEST, Some(meta.version)).await {
-            Ok(()) => {}
-            Err(StoreError::NotFound { .. } | StoreError::PreconditionFailed { .. }) => {
+        // The incarnation this removal is about (the first manifest we see); a different one
+        // later is a new repository, not ours to remove.
+        let mut target: Option<Option<String>> = None;
+        let mut attempts = 0;
+        let manifest = loop {
+            attempts += 1;
+            // Presence, not contents: a repository whose manifest does not decode must still
+            // be removable.
+            let Some(meta) = root.head(keys::MANIFEST).await? else {
+                return Err(WalError::NotFound);
+            };
+            let manifest = get_message::<Manifest>(&root, keys::MANIFEST)
+                .await
+                .ok()
+                .flatten()
+                .map(|(_, m)| m);
+            let incarnation = manifest.as_ref().map(|m| m.incarnation.clone());
+            if manifest.as_ref().is_some_and(|m| m.removed)
+                || target.as_ref().is_some_and(|t| *t != incarnation)
+            {
                 return Err(WalError::NotFound);
             }
-            Err(e) => return Err(e.into()),
-        }
+            target = Some(incarnation.clone());
+            // Drop the handle so no request on this instance publishes into a repository that
+            // is being removed; in-flight requests hold their own Arc (their CAS fails).
+            self.repos.remove(id);
+            self.invalidate_listing();
+            // The removal commits by replacing the manifest with a tombstone, conditional on
+            // the version we looked at. The manifest is never DELETEd: S3 has no conditional
+            // delete, and a DELETE that reached the bucket late would remove whatever manifest
+            // is there then, a newer repository's included. A PUT conditional on an old
+            // version cannot. `cas_manifest` reads the write back: an acknowledgement alone
+            // is not proof.
+            let tombstone = Manifest {
+                format_version: WAL_FORMAT_VERSION,
+                repo: id.to_string(),
+                incarnation: incarnation.clone().unwrap_or_default(),
+                layout: manifest.as_ref().map_or(0, |m| m.layout),
+                removed: true,
+                revision: manifest.as_ref().map_or(1, |m| m.revision + 1),
+                updated_at: Some(walgit_proto::time::now()),
+                writer: crate::handle::instance_id(),
+                ..Default::default()
+            };
+            let result = crate::publish::cas_manifest(
+                &root,
+                &tombstone,
+                &tombstone,
+                PutMode::Update(meta.version),
+            )
+            .await;
+            match result {
+                Ok(_) => break manifest,
+                Err(
+                    StoreError::PreconditionFailed { .. }
+                    | StoreError::Retryable(_)
+                    | StoreError::NotFound { .. },
+                ) => {
+                    // Ours may have landed, someone else may have removed it, or a writer
+                    // moved the manifest: decide from the bucket.
+                    let now = get_message::<Manifest>(&root, keys::MANIFEST)
+                        .await?
+                        .map(|(_, m)| m);
+                    if now
+                        .as_ref()
+                        .is_some_and(|m| m.removed && Some(m.incarnation.clone()) == incarnation)
+                    {
+                        break manifest;
+                    }
+                    if attempts >= 8 {
+                        return Err(WalError::Retry { attempts });
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        self.repos.remove(id);
+        self.invalidate_listing();
+        // Now the removed incarnation's objects. Nothing can reference them again (a new
+        // repository at this path gets a new incarnation and subtree), so a delete that lands
+        // late harms nothing. Flat repositories (before layouts): their flat keys, never an
+        // `i/` subtree. Interrupted here, they stay as garbage for the sweep.
         let objects = match &manifest {
             Some(m) if m.layout == LAYOUT_INCARNATION => repo_store(&self.store, id, m),
             _ => root.clone(),
@@ -223,7 +283,8 @@ impl Registry {
             let mut last = None;
             while let Some(res) = stream.next().await {
                 let m = res?;
-                if !(flat && m.key.starts_with(INCARNATIONS_DIR)) {
+                let keep = m.key == keys::MANIFEST || (flat && m.key.starts_with(INCARNATIONS_DIR));
+                if !keep {
                     objects.delete(&m.key, None).await?;
                 }
                 last = Some(m.key);
@@ -234,6 +295,7 @@ impl Registry {
             }
         }
         discard_local_dir(&id.local_dir(&self.cache_root))?;
+        self.repos.remove(id);
         Ok(())
     }
 
@@ -270,14 +332,11 @@ impl Registry {
         format: ObjectFormat,
         pending: bool,
     ) -> Result<Arc<RepoHandle>, WalError> {
-        if let Some(h) = self.repos.get(id) {
-            return Ok(h.clone());
-        }
         let gate = self.opening.entry(id.clone()).or_default().clone();
         let _g = gate.lock().await;
-        if let Some(h) = self.repos.get(id) {
-            return Ok(h.clone());
-        }
+        // Never answer a create from memory: a cached handle may describe a repository that
+        // has been removed since. The bucket decides (AlreadyExists, or ours).
+        self.repos.remove(id);
 
         let incarnation = uuid::Uuid::new_v4().simple().to_string();
         let manifest = Manifest {
@@ -297,6 +356,7 @@ impl Registry {
             incarnation: incarnation.clone(),
             layout: LAYOUT_INCARNATION,
             pending_create: pending,
+            removed: false,
         };
         let prefixed = repo_store(&self.store, id, &manifest);
         let buf = bytes::Bytes::from(manifest.encode_to_vec());
@@ -319,8 +379,8 @@ impl Registry {
                     // A create that never finished: not a repository. Take it over (CAS on
                     // the version we read: a create racing us wins or loses cleanly). Its
                     // objects live in its own incarnation's subtree, unreferenced from now on.
-                    Ok(Some((meta, m))) if m.pending_create => {
-                        tracing::warn!(repo = %id, abandoned = %m.incarnation, "taking over an unfinished create");
+                    Ok(Some((meta, m))) if m.pending_create || m.removed => {
+                        tracing::warn!(repo = %id, previous = %m.incarnation, removed = m.removed, "taking over an unfinished create or a removed repository");
                         prefixed
                             .put(
                                 keys::MANIFEST,
@@ -367,7 +427,11 @@ impl Registry {
                 let handle = Arc::new(handle);
                 handle.set_self_arc(handle.clone());
 
-                self.repos.insert(id.clone(), handle.clone());
+                // A pending repository is not a repository yet: only its creator holds the
+                // handle; everyone else opens it from the bucket once it is sealed.
+                if !pending {
+                    self.repos.insert(id.clone(), handle.clone());
+                }
                 self.invalidate_listing();
                 Ok(handle)
             }
@@ -440,8 +504,17 @@ impl Registry {
             .map(|id| {
                 let store = self.store.clone();
                 async move {
-                    let key = format!("{}{}", id.store_prefix(), keys::MANIFEST);
-                    store.head(&key).await.map(|m| m.map(|_| id))
+                    // Read, not HEAD: a tombstone (a removed repository) is present but absent.
+                    // A manifest that does not decode is a damaged repository, still listed.
+                    let root = Prefixed::new(store, id.store_prefix());
+                    match walgit_store::ObjectStoreExt::get_bytes(&root, keys::MANIFEST).await {
+                        Ok(Some((_, bytes))) => {
+                            let removed = Manifest::decode(bytes.as_ref()).is_ok_and(|m| m.removed);
+                            Ok((!removed).then_some(id))
+                        }
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(e),
+                    }
                 }
             })
             .buffer_unordered(32)
@@ -664,6 +737,40 @@ fn remove_discarded_dirs(root: &std::path::Path) {
         for e in entries.filter_map(Result::ok) {
             if e.file_name().to_string_lossy().contains(".discarded-") {
                 tracing::info!(path = %e.path().display(), "removing a local copy discarded before a restart");
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+}
+
+/// Remove from a local copy what no manifest state of this process can vouch for: packs the
+/// manifest does not reference (nor lists for later local removal or remote serving), and
+/// loose objects (walgit never keeps any). A publish that was killed or dropped after it
+/// ingested its pack leaves exactly these; anything built on the cache must not see them as
+/// "already there" while the bucket lacks them.
+fn drop_unreferenced(local: &LocalRepo, manifest: &Manifest, state: &RepoState) {
+    let keep: std::collections::HashSet<&str> = manifest
+        .packs
+        .iter()
+        .map(|p| p.checksum.as_str())
+        .chain(state.pending_pack_removals.iter().map(String::as_str))
+        .chain(state.remote_served.iter().map(String::as_str))
+        .collect();
+    if let Ok(packs) = local.packs() {
+        for p in packs {
+            let hex = p.checksum.to_hex().to_string();
+            if !keep.contains(hex.as_str()) {
+                tracing::info!(pack = %hex, "removing a local pack the manifest does not reference");
+                let _ = local.remove_pack(&p.checksum);
+            }
+        }
+    }
+    let objects = local.path().join("objects");
+    if let Ok(entries) = std::fs::read_dir(&objects) {
+        for e in entries.filter_map(Result::ok) {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }
