@@ -14,21 +14,15 @@
 //!      but does not sink the batch.
 //!   3. Build `LogEntry`s for valid txns with contiguous seqs starting at
 //!      `head_seq + 1`.
-//!   4. Write one log segment object (`log/<first_seq>.pb`, framed) with
-//!      `PutMode::Create` ([`claim_log_slot`]). On 412 there are two cases:
-//!      a committed entry claimed the seq (re-sync, re-verify, re-seq, retry)
-//!      or an **orphan** — a writer crashed (or is mid-flight) between its log
-//!      PUT and its manifest CAS. Orphans are never overwritten: after a short
-//!      grace the seq is *burned* (the segment goes to the next free seq; the
-//!      log is strictly increasing, not dense — readers follow
-//!      `manifest.log_segments`) and the orphan is CAS-deleted after commit.
+//!   4. Write one log segment object under a key unique to this attempt
+//!      (`log/<first_seq>-<uuid>.pb`, [`write_log_segment`]): an unconditional
+//!      PUT, safe to retry, never contended.
 //!   5. CAS the manifest: `head_seq = last_seq`, `packs += new PackRefs`,
-//!      `log_segments += new segment`. On 412: re-sync (applies others'
-//!      entries), re-verify, CAS-delete *our* segment, retry with new seq. On
-//!      any other error the outcome is ambiguous (the bucket may have applied
-//!      the write and lost the response): re-read the manifest; if it lists
-//!      our segment the publish succeeded, else leave the segment in place
-//!      (an orphan is harmless, a deleted committed segment is not).
+//!      `log_segments += new segment`. Any failure, a 412 included (a lost
+//!      response to a retried request looks the same), is decided from the
+//!      bucket ([`cas_landed`]): if the manifest lists a segment of ours the
+//!      publish committed; otherwise re-sync, re-verify and retry. Nothing is
+//!      deleted: segments of attempts that lost are unreferenced garbage.
 //!   6. On success: apply all valid txns locally, update handle state, send
 //!      success responses.
 //!
@@ -157,18 +151,19 @@ pub(crate) async fn put_immutable_create(
     };
     match put {
         Ok(()) => Ok(()),
-        Err(StoreError::PreconditionFailed { .. }) => {
-            // "Already exists" is the normal reading, but verify before the
-            // manifest points at it: a 412 racing a GC delete (or a backend
-            // hiccup) must not leave a referenced object missing. Rare path,
-            // one HEAD; on a miss, write it unconditionally (content-addressed:
-            // whoever wins wrote the same bytes).
-            if store.head(&key).await?.is_some() {
+        Err(error) => {
+            // A 412 ("already exists"), or any error: the reply says nothing reliable (Hetzner
+            // answers some conditional PUTs with 500; a reply can be lost after the write
+            // landed). Decide from the bucket: the key is content-addressed, so an object of
+            // the expected size there is ours. Otherwise write it unconditionally (whoever wins
+            // wrote the same bytes).
+            if store.head(&key).await?.is_some_and(|m| m.size == size) {
                 Ok(())
             } else {
                 tracing::warn!(
                     key,
-                    "create-if-absent reported the object present but HEAD finds nothing; writing it"
+                    %error,
+                    "pack upload not confirmed; writing it unconditionally"
                 );
                 store
                     .put(
@@ -185,7 +180,6 @@ pub(crate) async fn put_immutable_create(
                     .map_err(WalError::Store)
             }
         }
-        Err(e) => Err(WalError::Store(e)),
     }
 }
 
@@ -194,167 +188,92 @@ pub(crate) async fn put_immutable_create(
 /// A log segment written and owned by this writer, awaiting the manifest CAS.
 pub(crate) struct LogSlot {
     pub(crate) key: String,
-    pub(crate) version: walgit_store::Version,
     pub(crate) first_seq: u64,
-    /// Exact attempt-unique immutable bytes, retained until the CAS resolves.
     pub(crate) bytes: bytes::Bytes,
-    /// Orphan segments (key, version as observed) whose seqs were burned to
-    /// get here; CAS-deleted after our commit.
-    pub(crate) burned: Vec<(String, walgit_store::Version)>,
 }
 
-pub(crate) enum ClaimOutcome {
-    /// Segment written; commit it with the manifest CAS.
-    Claimed(LogSlot),
-    /// The seq was claimed by a committed entry: re-sync and retry.
-    Contended,
-}
-
-/// How long a foreign `log/<seq>.pb` may sit uncommitted at `head_seq+1`
-/// before we treat it as an orphan and burn the seq. A healthy writer CASes
-/// the manifest milliseconds after its log PUT.
-const ORPHAN_GRACE_PROBES: u32 = 3;
-const ORPHAN_GRACE_STEP: std::time::Duration = std::time::Duration::from_millis(100);
-/// Never burn more than this many seqs in one claim (a pile of orphans means
-/// something else is wrong).
-const MAX_BURN: usize = 8;
-
-/// Unconditional fresh read of the manifest (not the handle's cached view).
-pub(crate) async fn read_manifest_fresh(store: &Prefixed) -> Result<Option<Manifest>, WalError> {
-    use walgit_store::ObjectStoreExt;
-    match store.get_bytes(keys::MANIFEST).await? {
-        Some((_, b)) => {
-            let manifest = Manifest::decode(b.as_ref())
-                .map_err(|e| WalError::Corrupt(format!("manifest decode: {e}")))?;
-            crate::validate_manifest(&manifest)?;
-            Ok(Some(manifest))
-        }
-        None => Ok(None),
-    }
-}
-
-/// Claim `log/<seq>.pb` for the entries that `encode(first_seq)` produces,
-/// starting at `head_seq + 1` (the head this writer synced to).
-pub(crate) async fn claim_log_slot(
+/// Write the log segment for entries starting at `head_seq + 1` under a key unique to this
+/// attempt. Nothing else ever writes that key, so the PUT is unconditional and safe to retry;
+/// which attempt wins a seq is decided by the manifest CAS. Segments of attempts that lose
+/// are never referenced and never deleted here (garbage for a sweep).
+pub(crate) async fn write_log_segment(
     store: &Prefixed,
     head_seq: u64,
-    mut encode: impl FnMut(u64) -> bytes::Bytes,
-) -> Result<ClaimOutcome, WalError> {
-    let mut seq = head_seq + 1;
-    let mut burned: Vec<(String, walgit_store::Version)> = Vec::new();
+    encode: impl FnOnce(u64) -> bytes::Bytes,
+) -> Result<LogSlot, WalError> {
+    let first_seq = head_seq + 1;
+    let key = keys::log_segment_attempt_key(first_seq, &uuid::Uuid::new_v4().simple().to_string());
+    let bytes = encode(first_seq);
+    let (entries, consumed) = frame::decode_entries(&bytes)
+        .map_err(|error| WalError::Corrupt(format!("candidate log: {error}")))?;
+    if consumed != bytes.len() || entries.is_empty() {
+        return Err(WalError::Corrupt("incomplete candidate log".into()));
+    }
+    // Same bytes to a key nobody else writes: retrying after an error is always safe.
+    let mut attempt = 0;
     loop {
-        let key = keys::log_segment_key(seq);
-        let encoded = encode(seq);
-        let (mut entries, consumed) = frame::decode_entries(&encoded)
-            .map_err(|error| WalError::Corrupt(format!("candidate log: {error}")))?;
-        if consumed != encoded.len() || entries.is_empty() {
-            return Err(WalError::Corrupt("incomplete candidate log".into()));
-        }
-        // Content-based version tokens can repeat after delete/recreate. A
-        // fresh nonce prevents a delayed delete from matching a later attempt.
-        if let Some(first) = entries.first_mut() {
-            first.meta.insert(
-                "walgit.publication_nonce".into(),
-                uuid::Uuid::new_v4().to_string(),
-            );
-        }
-        let bytes = frame::encode_entries(&entries);
         match store
-            .put(&key, PutBody::Bytes(bytes.clone()), PutMode::Create.into())
+            .put(
+                &key,
+                PutBody::Bytes(bytes.clone()),
+                PutMode::Overwrite.into(),
+            )
             .await
         {
-            Ok(meta) => {
-                return Ok(ClaimOutcome::Claimed(LogSlot {
-                    key,
-                    version: meta.version,
-                    first_seq: seq,
-                    bytes,
-                    burned,
-                }));
-            }
-            Err(StoreError::PreconditionFailed { .. }) => {}
-            Err(e) => return Err(WalError::Store(e)),
-        }
-        // Somebody wrote log/<seq>.pb. Committed (head moved) or orphan?
-        let mut probes = 0u32;
-        let orphan_version = loop {
-            let fresh = read_manifest_fresh(store).await?;
-            let fresh_head = fresh.as_ref().map_or(0, |m| m.head_seq);
-            if fresh_head >= seq {
-                return Ok(ClaimOutcome::Contended);
-            }
-            match store.head(&key).await? {
-                // The other writer cleaned up after its own CAS failure: the
-                // slot is free again.
-                None => break None,
-                Some(m) => {
-                    probes += 1;
-                    if probes >= ORPHAN_GRACE_PROBES {
-                        break Some(m.version);
-                    }
-                    tokio::time::sleep(ORPHAN_GRACE_STEP).await;
-                }
-            }
-        };
-        match orphan_version {
-            None => continue, // retry the Create at the same seq
-            Some(v) => {
-                tracing::warn!(
-                    key,
-                    seq,
-                    "orphaned log segment at the head (writer crashed between log PUT and manifest CAS); burning the seq"
-                );
-                burned.push((key, v));
-                if burned.len() >= MAX_BURN {
-                    return Err(WalError::Corrupt(format!(
-                        "{MAX_BURN} consecutive orphaned log segments from seq {}",
-                        head_seq + 1
-                    )));
-                }
-                seq += 1;
+            Ok(_) => break,
+            Err(e) if attempt >= 3 => return Err(e.into()),
+            Err(e) => {
+                attempt += 1;
+                tracing::warn!(key, error = %e, "log segment write failed; writing it again");
             }
         }
     }
+    Ok(LogSlot {
+        key,
+        first_seq,
+        bytes,
+    })
 }
 
-/// After a successful manifest CAS: CAS-delete the burned orphans (best effort).
-pub(crate) async fn sweep_burned(store: &Prefixed, slot: &LogSlot) {
-    for (key, version) in &slot.burned {
-        let _ = store.delete(key, Some(version.clone())).await;
-    }
-}
-
-/// After a manifest CAS `PreconditionFailed`: CAS-delete *our* segment (only
-/// the version we wrote; never anything a later writer put there).
-pub(crate) async fn drop_own_slot(store: &Prefixed, slot: &LogSlot) {
-    let _ = store.delete(&slot.key, Some(slot.version.clone())).await;
-}
-
-/// After a manifest CAS failed with a non-412 error: did the write land?
-/// `Ok(Some(manifest))` when the fresh manifest lists our segment (committed),
-/// `Ok(None)` when evidence is absent (unknown, not rejection; leave it alone).
+/// After a manifest CAS that did not return success (a 412 included: a lost response to a
+/// request that was retried looks exactly like one): did one of our attempts commit? The
+/// answer comes from the bucket: the manifest lists one of `ours` (segment keys only this
+/// request wrote). `None` means not committed *yet*; the caller re-syncs and tries again
+/// with a CAS on the version it then sees, so an earlier attempt and a new one can never
+/// both land.
 pub(crate) async fn cas_landed(
     store: &Prefixed,
-    slot: &LogSlot,
+    ours: &[String],
 ) -> Result<Option<(Manifest, walgit_store::Version)>, WalError> {
-    use walgit_store::ObjectStoreExt;
+    // A manifest is never deleted: not being able to read one means we cannot tell.
     let Some((meta, manifest)) =
         crate::store_proto::get_message::<Manifest>(store, keys::MANIFEST).await?
     else {
-        return Ok(None);
+        return Err(WalError::Corrupt(
+            "the manifest is not readable to settle the CAS".into(),
+        ));
     };
     crate::validate_manifest(&manifest)?;
-    let listed = manifest.log_segments.iter().any(|s| {
-        s.key == slot.key && s.first_seq == slot.first_seq && s.size == slot.bytes.len() as u64
-    });
-    if !listed {
-        return Ok(None);
-    }
-    let exact = store
-        .get_bytes(&slot.key)
-        .await?
-        .is_some_and(|(_, bytes)| bytes == slot.bytes);
-    Ok(exact.then_some((manifest, meta.version)))
+    let listed = manifest.log_segments.iter().any(|s| ours.contains(&s.key));
+    Ok(listed.then_some((manifest, meta.version)))
+}
+
+/// The log entry of a repository created with content (`Registry::create_with`): seq 1.
+pub(crate) fn build_initial_entry(
+    pack: Option<PackRef>,
+    txn: &RefTransaction,
+    writer: &str,
+) -> LogEntry {
+    build_log_entry_at(
+        1,
+        EntryKind::Push,
+        pack,
+        Some(txn),
+        Vec::new(),
+        &HashMap::new(),
+        writer,
+        None,
+    )
 }
 
 /// Verify a ref transaction against a working ref map. Returns per-ref results.
@@ -520,6 +439,8 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
     let needs_initial_sync = batch.iter().any(|req| !req.synced);
 
     let mut attempts = 0u32;
+    // Segment keys of every attempt of this batch: a late attempt may be the one that landed.
+    let mut ours: Vec<String> = Vec::new();
 
     loop {
         // 1. Sync to get current manifest + refs. CAS retries must re-sync;
@@ -630,6 +551,10 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
         let build = |first_seq: u64| -> (Vec<LogEntry>, Vec<PackRef>) {
             let mut entries = Vec::with_capacity(valid_indices.len());
             let mut new_packs = Vec::new();
+            // Identical packs (concurrent requests with the same new objects) and packs
+            // already live are listed once.
+            let mut listed: std::collections::HashSet<String> =
+                manifest.packs.iter().map(|p| p.checksum.clone()).collect();
             for (offset, (req, _)) in batch
                 .iter()
                 .zip(&verified)
@@ -637,11 +562,15 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
                 .enumerate()
             {
                 let seq = first_seq + offset as u64;
-                let pack_ref = req.pack.as_ref().map(|p| {
-                    let mut descriptor = pack_ref_from_ingested(p, seq);
-                    descriptor.published_at = Some(published_at);
-                    descriptor
-                });
+                let pack_ref = req
+                    .pack
+                    .as_ref()
+                    .map(|p| {
+                        let mut descriptor = pack_ref_from_ingested(p, seq);
+                        descriptor.published_at = Some(published_at);
+                        descriptor
+                    })
+                    .filter(|d| listed.insert(d.checksum.clone()));
                 if let Some(pr) = &pack_ref {
                     new_packs.push(pr.clone());
                 }
@@ -673,7 +602,7 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
         }
         .instrument(span.clone());
 
-        let claim = claim_log_slot(&handle.store, head_seq, |first_seq| {
+        let claim = write_log_segment(&handle.store, head_seq, |first_seq| {
             let (entries, _) = build(first_seq);
             frame::encode_entries(entries.iter())
         })
@@ -683,22 +612,11 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
             return finish_all_errors(batch, e);
         }
 
-        // 5. The log slot: claimed (ours to commit) or contended (someone
-        // committed at that seq; re-sync and retry).
+        // 5. Our segment, under a key unique to this attempt.
+        // If it cannot be written, nothing was committed (no manifest names it).
         let slot = match claim_result {
-            Ok(ClaimOutcome::Claimed(slot)) => slot,
-            Ok(ClaimOutcome::Contended) => {
-                attempts += 1;
-                if attempts >= max_retries {
-                    span.record("cas_retries", attempts);
-                    return finish_with_error(batch, &valid_indices, WalError::Retry { attempts });
-                }
-                continue;
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                return finish_with_error_msg(batch, &valid_indices, &msg, e);
-            }
+            Ok(slot) => slot,
+            Err(e) => return finish_all_errors(batch, e),
         };
         let first_seq = slot.first_seq;
         let (entries, new_packs) = build(first_seq);
@@ -735,6 +653,7 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
             None => PutMode::Create,
         };
 
+        ours.push(slot.key.clone());
         let cas = handle
             .store
             .put(
@@ -744,12 +663,10 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
             )
             .instrument(span.clone())
             .await;
-        // A non-412 error is ambiguous: the bucket may have applied the CAS and
-        // lost the response. Look before deciding.
+        // Any failure, a 412 included, is decided from the bucket (`cas_landed`).
         let committed: Option<(Manifest, walgit_store::Version)> = match cas {
             Ok(meta) => Some((updated, meta.version)),
-            Err(StoreError::PreconditionFailed { .. }) => None,
-            Err(e) => match cas_landed(&handle.store, &slot)
+            Err(e) => match cas_landed(&handle.store, &ours)
                 .instrument(span.clone())
                 .await
             {
@@ -757,13 +674,7 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
                     tracing::warn!(repo = %handle.id, seq = last_seq, "manifest CAS errored but landed: {e}");
                     Some((fresh, version))
                 }
-                Ok(None) => {
-                    // Outcome unknown. Leave the segment: a later writer burns past
-                    // it and sweeps it; deleting here could race a lost-response
-                    // commit that `cas_landed` itself failed to observe.
-                    let msg = e.to_string();
-                    return finish_with_error_msg(batch, &valid_indices, &msg, WalError::Store(e));
-                }
+                Ok(None) => None,
                 Err(e2) => {
                     let msg = format!("{e} (and re-reading the manifest failed: {e2})");
                     return finish_with_error_msg(batch, &valid_indices, &msg, WalError::Store(e));
@@ -808,6 +719,20 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
                     .zip(&verified)
                     .filter(|(_, v)| v.valid && !already_applied && committed.head_seq == last_seq)
                 {
+                    // The pack enters the local copy only now that the bucket has it: the copy
+                    // never holds what no committed manifest references. A caller may have
+                    // staged it there already (then this is a no-op).
+                    if let Some(p) = &req.pack
+                        && !handle.local.pack_path(&p.checksum).exists()
+                        && let Err(e) = handle
+                            .local
+                            .install_pack(&p.pack_path, &p.idx_path, &[])
+                            .await
+                    {
+                        tracing::warn!(repo = %handle.id, seq = last_seq, error = %e, "published (CAS ok), but installing the pack locally failed; the next sync downloads it");
+                        local_ok = false;
+                        break;
+                    }
                     if let Err(e) = handle.local.apply_ref_txn(&req.txn, false) {
                         tracing::warn!(repo = %handle.id, seq = last_seq, error = %e, "published (CAS ok), but applying the ref txn to the local copy failed; the next sync replays it");
                         metrics::counter!("walgit_publish_local_apply_failed_total").increment(1);
@@ -851,10 +776,6 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
                     handle.manifest_version.lock().take();
                 }
             }
-            sweep_burned(&handle.store, &slot)
-                .instrument(span.clone())
-                .await;
-
             for e in &entries {
                 if let Some(t) = e.created_at.as_ref() {
                     note_entry_time(handle, e.seq, t);
@@ -903,10 +824,7 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
             span.record("cas_retries", attempts);
             return Ok(());
         }
-        // Lost the CAS: drop exactly the segment we wrote, re-sync, retry.
-        drop_own_slot(&handle.store, &slot)
-            .instrument(span.clone())
-            .await;
+        // Not committed (yet): re-sync and retry. Our segment stays (unreferenced garbage).
         attempts += 1;
         if attempts >= max_retries {
             span.record("cas_retries", attempts);
@@ -919,12 +837,29 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
 /// Send error responses to ALL request senders, then return the error.
 /// Used when the batch fails before the CAS loop (upload, sync, refs).
 fn finish_all_errors(batch: Vec<PublishRequest>, err: WalError) -> Result<(), WalError> {
-    let msg = err.to_string();
     for req in batch {
-        let _ = req.response.send(Err(WalError::Corrupt(msg.clone())));
+        let _ = req.response.send(Err(waiter_error(&err)));
     }
     Err(err)
 }
+/// The batch error, for each waiter (`WalError` is not `Clone`), keeping its kind: a transient
+/// store failure must reach the caller as retryable, never as corruption ("repository is
+/// damaged").
+fn waiter_error(err: &WalError) -> WalError {
+    let msg = err.to_string();
+    match err {
+        WalError::Store(e) if e.is_retryable() => {
+            WalError::Store(StoreError::Retryable(anyhow::anyhow!(msg)))
+        }
+        WalError::Retry { attempts } => WalError::Retry {
+            attempts: *attempts,
+        },
+        WalError::NotFound => WalError::NotFound,
+        WalError::Corrupt(m) => WalError::Corrupt(m.clone()),
+        _ => WalError::Store(StoreError::Other(anyhow::anyhow!(msg))),
+    }
+}
+
 /// Send error responses to valid request senders, then return the error.
 /// Converts the error to a string for each sender since `WalError` is not Clone.
 fn finish_with_error(
@@ -932,14 +867,13 @@ fn finish_with_error(
     valid_indices: &[usize],
     err: WalError,
 ) -> Result<(), WalError> {
-    let msg = err.to_string();
     // Every waiter gets an answer: the valid ones the batch error, the
     // rejected ones their per-ref rejection would be lost here — report the
     // batch error too rather than dropping the channel ("publisher dropped
     // response" told the caller nothing).
     let _ = valid_indices;
     for req in batch {
-        let _ = req.response.send(Err(WalError::Corrupt(msg.clone())));
+        let _ = req.response.send(Err(waiter_error(&err)));
     }
     Err(err)
 }
@@ -1014,6 +948,30 @@ pub(crate) async fn publish_compact_classified(
     classification: Option<&crate::PackClassification>,
     candidates: &[crate::CoverageSnapshot],
 ) -> Result<u64, WalError> {
+    publish_compact_from(
+        handle,
+        new_pack,
+        supersedes,
+        tier,
+        classification,
+        candidates,
+        None,
+    )
+    .await
+}
+
+/// [`publish_compact_classified`], with the pack read from `staged` (`pack-<hex>.pack`, its
+/// `.idx` beside it) instead of the local copy: a pack of *new* objects enters the local copy
+/// only after its commit, so the copy never holds objects no committed manifest references.
+async fn publish_compact_from(
+    handle: &RepoHandle,
+    new_pack: PackInfo,
+    supersedes: Vec<gix_hash::ObjectId>,
+    tier: u32,
+    classification: Option<&crate::PackClassification>,
+    candidates: &[crate::CoverageSnapshot],
+    staged: Option<&std::path::Path>,
+) -> Result<u64, WalError> {
     let writer = crate::handle::instance_id();
     let max_retries = handle.cfg.wal.cas_max_retries;
 
@@ -1021,7 +979,10 @@ pub(crate) async fn publish_compact_classified(
     // immutable objects use create-if-absent and duplicate creates are
     // harmless; run every upload concurrently.
     let checksum = new_pack.checksum.to_string();
-    let pack_path = handle.local.pack_path(&new_pack.checksum);
+    let pack_path = staged.map_or_else(
+        || handle.local.pack_path(&new_pack.checksum),
+        std::path::Path::to_path_buf,
+    );
     let idx_path = {
         let mut p = pack_path.clone();
         p.set_extension("idx");
@@ -1061,6 +1022,7 @@ pub(crate) async fn publish_compact_classified(
         .collect();
 
     let mut attempts = 0u32;
+    let mut ours: Vec<String> = Vec::new();
 
     loop {
         if attempts > 0 {
@@ -1101,20 +1063,10 @@ pub(crate) async fn publish_compact_classified(
             settings: None,
         };
 
-        let slot = match claim_log_slot(&handle.store, manifest.head_seq, |seq| {
+        let slot = write_log_segment(&handle.store, manifest.head_seq, |seq| {
             frame::encode_entries(std::iter::once(&make_entry(seq)))
         })
-        .await?
-        {
-            ClaimOutcome::Claimed(slot) => slot,
-            ClaimOutcome::Contended => {
-                attempts += 1;
-                if attempts >= max_retries {
-                    return Err(WalError::Retry { attempts });
-                }
-                continue;
-            }
-        };
+        .await?;
         let seq = slot.first_seq;
 
         // Build updated manifest
@@ -1142,14 +1094,10 @@ pub(crate) async fn publish_compact_classified(
         let changed = vec![pack_ref.checksum.clone()];
         let cfg = handle.validated_config_for_manifest(&manifest)?;
         crate::classification::prune_invalid_coverages(&mut updated, &cfg, &changed);
-        if let Err(e) = crate::classification::validate_certificates(
+        crate::classification::validate_certificates(
             handle, &manifest, &updated, &changed, candidates,
         )
-        .await
-        {
-            drop_own_slot(&handle.store, &slot).await;
-            return Err(e);
-        }
+        .await?;
 
         let seg_ref = LogSegmentRef {
             key: slot.key.clone(),
@@ -1178,19 +1126,33 @@ pub(crate) async fn publish_compact_classified(
                 mode.into(),
             )
             .await;
+        ours.push(slot.key.clone());
         let committed = match cas {
             Ok(meta) => Some((updated, meta.version)),
-            Err(StoreError::PreconditionFailed { .. }) => None,
-            Err(e) => match cas_landed(&handle.store, &slot).await {
+            Err(e) => match cas_landed(&handle.store, &ours).await {
                 Ok(Some((fresh, version))) => {
                     tracing::warn!(repo = %handle.id, seq, "compact manifest CAS errored but landed: {e}");
                     Some((fresh, version))
                 }
-                Ok(None) | Err(_) => return Err(WalError::Store(e)),
+                Ok(None) => None,
+                Err(_) => return Err(WalError::Store(e)),
             },
         };
         if let Some((committed, version)) = committed {
             let _sync = handle.sync_mutex.lock().await;
+            // Committed: now a staged pack enters the local copy. If that fails, forget the
+            // known version so the next sync reconciles (and downloads it).
+            if let Some(staged) = staged
+                && !handle.local.pack_path(&new_pack.checksum).exists()
+                && let Err(e) = handle
+                    .local
+                    .install_pack(staged, &staged.with_extension("idx"), &[])
+                    .await
+            {
+                tracing::warn!(error = %e, "published (CAS ok), but installing the pack locally failed; the next sync downloads it");
+                handle.manifest_version.lock().take();
+                return Ok(seq);
+            }
             let applied_seq = handle.state.lock().applied_seq;
             if committed.head_seq > seq
                 && applied_seq < committed.head_seq
@@ -1225,10 +1187,8 @@ pub(crate) async fn publish_compact_classified(
                 }
             }
             crate::state::save_state(handle.local.path(), &handle.state.lock().clone())?;
-            sweep_burned(&handle.store, &slot).await;
             return Ok(seq);
         }
-        drop_own_slot(&handle.store, &slot).await;
         attempts += 1;
         if attempts >= max_retries {
             return Err(WalError::Retry { attempts });
@@ -1369,6 +1329,21 @@ pub(crate) async fn add_pack_impl(
         })?;
     let checksum = gix_hash::ObjectId::from_hex(hex.as_bytes())
         .map_err(|e| WalError::Corrupt(format!("bad pack name {name}: {e}")))?;
+    if history_of.is_none() && idx == pack.with_extension("idx") {
+        // New objects: published from where they are, moved into the local copy after the
+        // commit.
+        let info = PackInfo {
+            checksum,
+            pack_size: std::fs::metadata(pack)?.len(),
+            idx_size: std::fs::metadata(idx)?.len(),
+            object_count: idx_object_count(idx)?,
+            has_rev: false,
+            has_bitmap: false,
+            has_commit_graph: false,
+            history_of: None,
+        };
+        return publish_compact_from(handle, info, Vec::new(), tier, None, &[], Some(pack)).await;
+    }
     let dest = handle.local.pack_path(&checksum);
     std::fs::create_dir_all(
         dest.parent()
@@ -1392,6 +1367,17 @@ pub(crate) async fn add_pack_impl(
     publish_compact_impl(handle, info, Vec::new(), tier).await
 }
 
+/// Object count of a pack index: its last fan-out entry (after the 8-byte version-2 header).
+fn idx_object_count(idx: &std::path::Path) -> Result<u64, WalError> {
+    let bytes = std::fs::read(idx)?;
+    let fanout = if bytes.starts_with(b"\xfftOc") { 8 } else { 0 };
+    let last: [u8; 4] = bytes
+        .get(fanout + 255 * 4..fanout + 256 * 4)
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| WalError::Corrupt(format!("truncated pack index {}", idx.display())))?;
+    Ok(u64::from(u32::from_be_bytes(last)))
+}
+
 /// D24: publish a settings document — one SETTINGS log entry (history) and the
 /// manifest's inline `settings` (what readers use), committed by the manifest
 /// CAS like every other write. Round trips on the happy path: log PUT + manifest
@@ -1405,6 +1391,7 @@ pub(crate) async fn publish_settings_impl(
     let writer = crate::handle::instance_id();
     let max_retries = handle.cfg.wal.cas_max_retries;
     let mut attempts = 0u32;
+    let mut ours: Vec<String> = Vec::new();
     loop {
         handle.sync_impl_level(crate::sync::SyncLevel::Refs).await?;
         let (manifest, known_version) = handle.manifest_pair();
@@ -1433,20 +1420,11 @@ pub(crate) async fn publish_settings_impl(
             settings: Some(settings.clone()),
         };
 
-        let slot = match claim_log_slot(&handle.store, manifest.head_seq, |seq| {
+        let slot = write_log_segment(&handle.store, manifest.head_seq, |seq| {
             frame::encode_entries(std::iter::once(&make_entry(seq)))
         })
-        .await?
-        {
-            ClaimOutcome::Claimed(slot) => slot,
-            ClaimOutcome::Contended => {
-                attempts += 1;
-                if attempts >= max_retries {
-                    return Err(WalError::Retry { attempts });
-                }
-                continue;
-            }
-        };
+        .await?;
+        ours.push(slot.key.clone());
         let seq = slot.first_seq;
         let mut updated: Manifest = (*manifest).clone();
         updated.head_seq = seq;
@@ -1467,16 +1445,31 @@ pub(crate) async fn publish_settings_impl(
             Some(v) => PutMode::Update(v.clone()),
             None => PutMode::Create,
         };
-        match handle
+        let cas = handle
             .store
             .put(
                 keys::MANIFEST,
                 PutBody::Bytes(bytes::Bytes::from(buf)),
                 mode.into(),
             )
-            .await
-        {
-            Ok(meta) => {
+            .await;
+        let cas = match cas {
+            Ok(meta) => Ok(meta.version),
+            Err(e) => match cas_landed(&handle.store, &ours).await? {
+                Some((fresh, version)) => {
+                    updated = fresh;
+                    Ok(version)
+                }
+                None => Err(e),
+            },
+        };
+        match cas {
+            Ok(version) => {
+                let meta = walgit_store::ObjectMeta {
+                    key: keys::MANIFEST.into(),
+                    size: 0,
+                    version,
+                };
                 let _sync = handle.sync_mutex.lock().await;
                 if !handle.adopt_manifest(Arc::new(updated.clone()), meta.version.clone()) {
                     return Ok(revision);
@@ -1496,12 +1489,10 @@ pub(crate) async fn publish_settings_impl(
                 }
                 crate::state::save_state(handle.local.path(), &handle.state.lock().clone())?;
                 *handle.effective.lock() = None;
-                sweep_burned(&handle.store, &slot).await;
                 tracing::info!(repo = %handle.id, seq, revision, author, "settings published");
                 return Ok(revision);
             }
-            Err(StoreError::PreconditionFailed { .. }) => {
-                drop_own_slot(&handle.store, &slot).await;
+            Err(StoreError::PreconditionFailed { .. } | StoreError::Retryable(_)) => {
                 attempts += 1;
                 if attempts >= max_retries {
                     return Err(WalError::Retry { attempts });
@@ -1510,59 +1501,5 @@ pub(crate) async fn publish_settings_impl(
             }
             Err(e) => return Err(WalError::Store(e)),
         }
-    }
-}
-
-#[cfg(test)]
-mod claim_tests {
-    use super::*;
-    use walgit_store::ObjectStoreExt;
-
-    #[tokio::test]
-    async fn recreated_claims_have_distinct_bytes_and_resolution_checks_identity()
-    -> anyhow::Result<()> {
-        let truth = walgit_store::memory::MemoryStore::shared();
-        let store = Prefixed::new(truth, "repos/o/claims/");
-        let encode = |seq| {
-            frame::encode_entries([&LogEntry {
-                seq,
-                kind: EntryKind::Push as i32,
-                ..Default::default()
-            }])
-        };
-        let ClaimOutcome::Claimed(first) = claim_log_slot(&store, 0, encode).await? else {
-            anyhow::bail!("uncontended claim expected");
-        };
-        drop_own_slot(&store, &first).await;
-        let ClaimOutcome::Claimed(second) = claim_log_slot(&store, 0, encode).await? else {
-            anyhow::bail!("uncontended recreated claim expected");
-        };
-        assert_ne!(
-            first.bytes, second.bytes,
-            "content-based tokens must not alias attempts"
-        );
-        let manifest = Manifest {
-            format_version: walgit_proto::WAL_FORMAT_VERSION,
-            object_format: "sha1".into(),
-            head_seq: 1,
-            min_seq: 1,
-            log_segments: vec![LogSegmentRef {
-                key: second.key.clone(),
-                first_seq: 1,
-                last_seq: 1,
-                size: second.bytes.len() as u64,
-                sealed: true,
-            }],
-            ..Default::default()
-        };
-        store
-            .put_bytes(keys::MANIFEST, manifest.encode_to_vec(), PutMode::Create)
-            .await?;
-        assert!(
-            cas_landed(&store, &first).await?.is_none(),
-            "same key and sequence are insufficient"
-        );
-        assert!(cas_landed(&store, &second).await?.is_some());
-        Ok(())
     }
 }

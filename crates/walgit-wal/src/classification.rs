@@ -376,9 +376,10 @@ impl RepoHandle {
         snapshots: &[CoverageSnapshot],
         lease: &tokio::sync::Mutex<walgit_store::coord::LeaseGuard>,
     ) -> Result<u64, WalError> {
-        use crate::publish::{ClaimOutcome, claim_log_slot, drop_own_slot, sweep_burned};
+        use crate::publish::write_log_segment;
         use walgit_proto::v1::{EntryKind, LogEntry, LogSegmentRef};
         use walgit_proto::{frame, keys, time};
+        let mut ours: Vec<String> = Vec::new();
         if inputs.is_empty() || outputs.is_empty() || inputs.len() > 4096 || outputs.len() > 4096 {
             return Err(invalid(
                 "replacement needs bounded, nonempty input/output sets",
@@ -479,7 +480,7 @@ impl RepoHandle {
             )
             .await?;
             let at = time::now();
-            let slot = match claim_log_slot(&self.store, current.head_seq, |seq| {
+            let slot = write_log_segment(&self.store, current.head_seq, |seq| {
                 let entry = LogEntry {
                     seq,
                     kind: EntryKind::Compact as i32,
@@ -490,11 +491,8 @@ impl RepoHandle {
                 };
                 frame::encode_entries(std::iter::once(&entry))
             })
-            .await?
-            {
-                ClaimOutcome::Claimed(slot) => slot,
-                ClaimOutcome::Contended => continue,
-            };
+            .await?;
+            ours.push(slot.key.clone());
             let seq = slot.first_seq;
             for retired in &mut updated.retired_packs {
                 if retire.contains(&retired.checksum)
@@ -528,8 +526,10 @@ impl RepoHandle {
                 .await;
             let committed = match result {
                 Ok(meta) => Some((updated, meta.version)),
-                Err(StoreError::PreconditionFailed { .. }) => None,
-                Err(error) => match crate::publish::cas_landed(&self.store, &slot).await? {
+                Err(StoreError::PreconditionFailed { .. }) => {
+                    crate::publish::cas_landed(&self.store, &ours).await?
+                }
+                Err(error) => match crate::publish::cas_landed(&self.store, &ours).await? {
                     Some(pair) => Some(pair),
                     None => return Err(error.into()),
                 },
@@ -551,10 +551,8 @@ impl RepoHandle {
                         }
                     }
                 }
-                sweep_burned(&self.store, &slot).await;
                 return Ok(seq);
             }
-            drop_own_slot(&self.store, &slot).await;
             tokio::time::sleep(std::time::Duration::from_millis(5 + u64::from(attempt) * 7)).await;
         }
         Err(WalError::Retry {

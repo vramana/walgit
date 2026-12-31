@@ -44,6 +44,10 @@ impl CoverageSnapshot {
 /// Reject unsupported durable formats instead of guessing their meaning. This
 /// cannot fence an older binary that never enforced `format_version`.
 pub fn validate_manifest(manifest: &Manifest) -> Result<(), WalError> {
+    // A tombstone: the repository was removed, for every reader.
+    if manifest.removed {
+        return Err(WalError::NotFound);
+    }
     if manifest.format_version != walgit_proto::WAL_FORMAT_VERSION {
         return Err(WalError::Corrupt(format!(
             "unsupported manifest format {}",

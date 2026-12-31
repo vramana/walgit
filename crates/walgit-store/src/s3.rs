@@ -92,6 +92,14 @@ impl S3Store {
             .region(region)
             .credentials_provider(creds)
             .force_path_style(cfg.s3.force_path_style)
+            // A request that stops making progress fails (and is retried or settled by its
+            // caller) instead of hanging forever: connect, and the socket idle between bytes.
+            .timeout_config(
+                aws_sdk_s3::config::timeout::TimeoutConfig::builder()
+                    .connect_timeout(std::time::Duration::from_secs(10))
+                    .read_timeout(std::time::Duration::from_mins(1))
+                    .build(),
+            )
             .behavior_version_latest();
 
         if !cfg.s3.endpoint.is_empty() {
@@ -99,7 +107,10 @@ impl S3Store {
         }
 
         let client = S3Client::from_conf(s3_config.build());
-        let http = reqwest::Client::builder().build()?;
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_mins(1))
+            .build()?;
 
         Ok(S3Store {
             client,

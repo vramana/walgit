@@ -270,8 +270,11 @@ pub async fn materialize_at(
         let mut found = Vec::new();
         let mut seq = start_seq + 1;
         while seq <= at_seq.min(manifest.min_seq.saturating_sub(1)) {
-            let key = walgit_proto::keys::log_segment_key(seq);
-            match handle.store().get_bytes(&key).await? {
+            let got = match folded_segment_key(&handle, seq).await? {
+                Some(k) => handle.store().get_bytes(&k).await?,
+                None => None,
+            };
+            match got {
                 Some((_, bytes)) => {
                     let (es, _) = walgit_proto::frame::decode_entries(&bytes)?;
                     let last = es.last().map_or(seq, |e| e.seq);
@@ -279,7 +282,7 @@ pub async fn materialize_at(
                     seq = last + 1;
                 }
                 None => bail!(
-                    "history before seq {} is folded into a checkpoint and log/{seq:016x}.pb is gone; the oldest rewindable state is seq {}",
+                    "history before seq {} is folded into a checkpoint and the log segment at seq {seq} is gone; the oldest rewindable state is seq {}",
                     manifest.min_seq,
                     manifest
                         .checkpoint
@@ -364,6 +367,40 @@ pub async fn materialize_at(
     );
 
     Ok(())
+}
+
+/// The key of the folded log segment starting at `seq`: the legacy `log/<seq>.pb`, or the one
+/// attempt-unique `log/<seq>-<attempt>.pb` there is. Several attempts at one seq (writers that
+/// lost the CAS) cannot be told apart once the manifest no longer lists the committed one, so
+/// that is an error rather than a guess.
+async fn folded_segment_key(
+    handle: &walgit_wal::RepoHandle,
+    seq: u64,
+) -> anyhow::Result<Option<String>> {
+    use futures::StreamExt as _;
+    use walgit_store::ObjectStore as _;
+    let legacy = walgit_proto::keys::log_segment_key(seq);
+    if handle.store().head(&legacy).await?.is_some() {
+        return Ok(Some(legacy));
+    }
+    let prefix = format!("{}-", legacy.trim_end_matches(".pb"));
+    let mut found = Vec::new();
+    let mut stream = handle.store().list(&prefix, None);
+    while let Some(meta) = stream.next().await {
+        let meta = meta?;
+        if meta.key.ends_with(".pb") {
+            found.push(meta.key);
+        }
+    }
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(found.pop()),
+        _ => bail!(
+            "the folded history at seq {seq} has {} candidate log segments ({}); cannot tell which one was committed",
+            found.len(),
+            found.join(", ")
+        ),
+    }
 }
 
 #[cfg(test)]

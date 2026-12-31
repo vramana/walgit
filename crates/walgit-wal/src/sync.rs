@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use crate::error::WalError;
-use crate::store_proto::{get_message, get_message_if_changed};
+use crate::store_proto::get_message;
+use prost::Message as _;
 use tracing::Instrument;
 use walgit_git::LocalRepo;
 use walgit_proto::keys;
@@ -90,25 +91,39 @@ pub(crate) enum SyncOutcome {
 pub(crate) async fn freshness_check(
     store: &Prefixed,
     known: Option<&Version>,
+    incarnation: &str,
 ) -> Result<SyncOutcome, WalError> {
     let outcome = match known {
-        Some(v) => match get_message_if_changed::<Manifest>(store, keys::MANIFEST, v).await? {
-            None => Ok(SyncOutcome::Unchanged),
-            Some((meta, manifest)) => Ok(SyncOutcome::Changed {
-                meta_version: meta.version,
-                manifest: std::sync::Arc::new(manifest),
-            }),
-        },
+        // An absent manifest is NotFound, never "unchanged".
+        Some(v) => {
+            match walgit_store::ObjectStoreExt::get_if_changed(store, keys::MANIFEST, v).await {
+                Ok(None) => SyncOutcome::Unchanged,
+                Ok(Some((meta, bytes))) => SyncOutcome::Changed {
+                    meta_version: meta.version,
+                    manifest: std::sync::Arc::new(
+                        Manifest::decode(bytes)
+                            .map_err(|e| WalError::Corrupt(format!("manifest decode: {e}")))?,
+                    ),
+                },
+                Err(walgit_store::StoreError::NotFound { .. }) => return Err(WalError::NotFound),
+                Err(e) => return Err(e.into()),
+            }
+        }
         None => match get_message::<Manifest>(store, keys::MANIFEST).await? {
-            None => Err(WalError::NotFound),
-            Some((meta, manifest)) => Ok(SyncOutcome::Changed {
+            None => return Err(WalError::NotFound),
+            Some((meta, manifest)) => SyncOutcome::Changed {
                 meta_version: meta.version,
                 manifest: std::sync::Arc::new(manifest),
-            }),
+            },
         },
-    }?;
+    };
     if let SyncOutcome::Changed { manifest, .. } = &outcome {
+        // A tombstone (NotFound), or another repository at this path since: this copy and its
+        // handle are of a repository that is gone.
         crate::validate_manifest(manifest)?;
+        if manifest.incarnation != incarnation {
+            return Err(WalError::NotFound);
+        }
     }
     Ok(outcome)
 }
@@ -542,6 +557,26 @@ pub(crate) async fn reconcile_packs_inner(
     level: SyncLevel,
     background_history: bool,
 ) -> Result<(), WalError> {
+    // Manifests written before publishes deduplicated their packs can list one pack twice
+    // (one commit pushed to two branches in one batch); two downloads of it into the same
+    // temporary path then collide. Work on the set.
+    let deduped;
+    let manifest = {
+        let mut seen = std::collections::HashSet::new();
+        if manifest
+            .packs
+            .iter()
+            .all(|p| seen.insert(p.checksum.as_str()))
+        {
+            manifest
+        } else {
+            let mut m = manifest.clone();
+            let mut seen = std::collections::HashSet::new();
+            m.packs.retain(|p| seen.insert(p.checksum.clone()));
+            deduped = m;
+            &deduped
+        }
+    };
     let store = &handle.store;
     let local = &handle.local;
     let segmented = manifest.packs.iter().any(|p| !p.pack_groups.is_empty());

@@ -1235,15 +1235,26 @@ async fn liveness_orphaned_log_segment_does_not_block_writers() -> Result<()> {
         .push_once(&c.instances[1], &c.id, Duration::from_secs(10))
         .await?;
     let head = c.truth_manifest().await?.head_seq;
-    let orphan = format!(
-        "{}{}",
+    // Segment keys are unique per attempt: the orphan is `log/<head+1>-<attempt>.pb`.
+    let orphan_prefix = format!(
+        "{}{}-",
         c.repo_prefix(),
-        walgit_proto::keys::log_segment_key(head + 1)
+        walgit_proto::keys::log_segment_key(head + 1).trim_end_matches(".pb")
     );
+    let orphans: Vec<String> = {
+        use futures::StreamExt as _;
+        let mut out = Vec::new();
+        let mut stream = c.truth.list(&orphan_prefix, None);
+        while let Some(m) = stream.next().await {
+            out.push(m?.key);
+        }
+        out
+    };
     ensure!(
-        c.truth.exists(&orphan).await?,
-        "setup: expected an orphan at {orphan}"
+        orphans.len() == 1,
+        "setup: expected one orphan under {orphan_prefix}, found {orphans:?}"
     );
+    let orphan = orphans[0].clone();
     c.restart(1);
 
     // Core: pushes from both instances must land.
@@ -1284,10 +1295,15 @@ async fn liveness_orphaned_log_segment_does_not_block_writers() -> Result<()> {
         matches!(out, walgit_server::ops::CompactOutcome::Published { .. }),
         "{out:?}"
     );
-    // The orphan was swept.
+    // The orphan is never referenced and never deleted in the request path (a late DELETE
+    // could otherwise hit a live key); it is garbage for a sweep.
     ensure!(
-        !c.truth.exists(&orphan).await?,
-        "orphan {orphan} still in the bucket after a commit burned past it"
+        !c.truth_manifest()
+            .await?
+            .log_segments
+            .iter()
+            .any(|s| s.key.ends_with(orphan.rsplit('/').next().unwrap_or(""))),
+        "orphan {orphan} is referenced by the manifest"
     );
     check_truth(&c, std::slice::from_ref(&p)).await?;
     Ok(())

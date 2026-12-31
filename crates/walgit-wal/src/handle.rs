@@ -39,6 +39,9 @@ pub struct CheckpointTimes {
 }
 
 pub struct RepoHandle {
+    /// Set when a sync finds the repository gone (tombstone, absent, or another incarnation at
+    /// this path): the registry then drops this handle instead of handing it out.
+    pub(crate) gone: std::sync::atomic::AtomicBool,
     pub(crate) id: RepoId,
     pub(crate) local: LocalRepo,
     pub(crate) store: Prefixed,
@@ -158,6 +161,7 @@ impl RepoHandle {
             last_freshness: PLMutex::new(None),
             last_access: PLMutex::new(Instant::now()),
             self_arc: std::sync::OnceLock::new(),
+            gone: std::sync::atomic::AtomicBool::new(false),
             publish_tx: PLMutex::new(None),
             publish_waiters: AtomicUsize::new(0),
             prefetch_inflight: std::sync::atomic::AtomicBool::new(false),
@@ -825,7 +829,19 @@ impl RepoHandle {
     /// by the caller. Packs are never touched here (see `sync_packs_phase`).
     pub(crate) async fn sync_locked_inner(&self, span: &tracing::Span) -> Result<(), WalError> {
         let known = self.manifest_version.lock().clone();
-        let outcome = crate::sync::freshness_check(&self.store, known.as_ref()).await?;
+        let outcome = match crate::sync::freshness_check(
+            &self.store,
+            known.as_ref(),
+            &self.manifest().incarnation,
+        )
+        .await
+        {
+            Err(WalError::NotFound) => {
+                self.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Err(WalError::NotFound);
+            }
+            other => other?,
+        };
         match outcome {
             crate::sync::SyncOutcome::Unchanged => self.update_freshness(),
             crate::sync::SyncOutcome::Changed {

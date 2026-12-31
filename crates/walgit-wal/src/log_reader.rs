@@ -18,10 +18,12 @@ pub(crate) async fn read_log_impl(
     // the repo's write lock here would deadlock callers that hold a read
     // guard (overview, tests), and freshness_ttl=0 makes that the common case.
     let (held, known) = handle.manifest_pair();
-    let manifest = match crate::sync::freshness_check(&handle.store, known.as_ref()).await? {
-        crate::sync::SyncOutcome::Unchanged => held,
-        crate::sync::SyncOutcome::Changed { manifest, .. } => manifest,
-    };
+    let manifest =
+        match crate::sync::freshness_check(&handle.store, known.as_ref(), &held.incarnation).await?
+        {
+            crate::sync::SyncOutcome::Unchanged => held,
+            crate::sync::SyncOutcome::Changed { manifest, .. } => manifest,
+        };
     read_log_manifest(handle, &manifest, from_seq, to_seq).await
 }
 

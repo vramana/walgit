@@ -59,6 +59,14 @@ message Manifest {
   RepoSettings settings = 12;
   // Exact committed download history; no time or count expiry.
   repeated RetiredPack retired_packs = 13;
+  // Random id of this repository's lifetime, set at create. A repository removed and created
+  // again at the same path gets a new one, so a local copy of the old one is never reused.
+  // Empty for repositories created before it existed.
+  string incarnation = 14;
+  // Tombstone: the repository was removed. A removal replaces the manifest with this (a CAS)
+  // and never DELETEs it: S3 has no conditional DELETE, and one that reached the bucket late
+  // would remove whatever manifest is there then. A create takes a tombstone over.
+  bool removed = 15;
 }
 
 // D24: per-repository settings — a TOML document restricted to the sections a

@@ -52,6 +52,12 @@ pub mod keys {
     pub fn log_segment_key(first_seq: u64) -> String {
         format!("{LOG_DIR}{first_seq:016x}.pb")
     }
+    /// `log/<first_seq:016x>-<attempt>.pb`: a log segment key unique to one write attempt.
+    /// Nobody else ever writes it, so its PUT needs no condition and is safe to retry, and
+    /// contention at a seq is decided by the manifest CAS alone.
+    pub fn log_segment_attempt_key(first_seq: u64, attempt: &str) -> String {
+        format!("{LOG_DIR}{first_seq:016x}-{attempt}.pb")
+    }
     pub fn pack_key(checksum_hex: &str) -> String {
         format!("{WAL_DIR}{checksum_hex}.pack")
     }

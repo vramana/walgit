@@ -19,6 +19,48 @@ use crate::handle::RepoHandle;
 use crate::state::{RepoState, load_state, save_state};
 use crate::store_proto::get_message;
 
+/// Initial content of a repository created with [`Registry::create_with`].
+pub struct Initial {
+    /// The objects, as a pack outside the local copy (it is moved in after the create commits).
+    pub pack: Option<walgit_git::IngestedPack>,
+    /// The refs to set (and HEAD), as a transaction from nothing.
+    pub txn: walgit_proto::v1::RefTransaction,
+}
+
+/// Remove a local copy: renamed aside first (atomic, so it is never seen half-deleted), then
+/// deleted. Only a crash in between leaves a `*.discarded-*` directory behind
+/// ([`remove_discarded_dirs`] at the next start).
+fn discard_local_dir(dir: &std::path::Path) -> Result<(), WalError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let mut aside = dir.as_os_str().to_owned();
+    aside.push(format!(".discarded-{}", uuid::Uuid::new_v4().simple()));
+    let aside = std::path::PathBuf::from(aside);
+    std::fs::rename(dir, &aside).map_err(WalError::Io)?;
+    let _ = std::fs::remove_dir_all(&aside);
+    Ok(())
+}
+
+/// Remove `<owner>/<name>.discarded-*` directories under `root`: local copies set aside by
+/// [`discard_local_dir`] whose removal a crash interrupted.
+fn remove_discarded_dirs(root: &std::path::Path) {
+    let Ok(owners) = std::fs::read_dir(root) else {
+        return;
+    };
+    for owner in owners.filter_map(Result::ok) {
+        let Ok(entries) = std::fs::read_dir(owner.path()) else {
+            continue;
+        };
+        for e in entries.filter_map(Result::ok) {
+            if e.file_name().to_string_lossy().contains(".discarded-") {
+                tracing::info!(path = %e.path().display(), "removing a local copy discarded before a restart");
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+}
+
 pub struct Registry {
     store: DynStore,
     cfg: Arc<walgit_config::Config>,
@@ -49,6 +91,7 @@ pub struct EvictReport {
 impl Registry {
     pub fn new(store: DynStore, cfg: Arc<walgit_config::Config>) -> Arc<Self> {
         let cache_root = cfg.cache.dir.clone();
+        remove_discarded_dirs(&cache_root);
         let blocks = crate::remote::BlockCache::new(cfg.cache.remote_block_bytes.as_u64());
         Arc::new(Registry {
             store,
@@ -78,24 +121,24 @@ impl Registry {
         &self.cfg
     }
 
-    /// Open an existing repo. Err(NotFound) if manifest.pb absent.
+    /// Open an existing repo. Err(NotFound) if manifest.pb is absent or a tombstone.
     pub async fn open(&self, id: &RepoId) -> Result<Arc<RepoHandle>, WalError> {
         // Every request that touches a repo goes through here: tag the
         // enclosing `http.request` span (no-op outside one).
         tracing::Span::current().record("repo", tracing::field::display(id));
-        if let Some(h) = self.repos.get(id) {
-            return Ok(h.clone());
+        if let Some(h) = self.cached(id) {
+            return Ok(h);
         }
         let gate = self.opening.entry(id.clone()).or_default().clone();
         let _g = gate.lock().await;
-        if let Some(h) = self.repos.get(id) {
-            return Ok(h.clone());
+        if let Some(h) = self.cached(id) {
+            return Ok(h);
         }
 
         let prefix = id.store_prefix();
         let prefixed = Prefixed::new(self.store.clone(), prefix);
 
-        // Read manifest (NotFound if absent)
+        // Read manifest (NotFound if absent or a tombstone)
         let Some((meta, manifest)) = get_message::<Manifest>(&prefixed, keys::MANIFEST).await?
         else {
             return Err(WalError::NotFound);
@@ -103,16 +146,22 @@ impl Registry {
 
         crate::validate_manifest(&manifest)?;
 
-        // Open or init local repo (LocalRepo joins owner/name.git onto the root).
-        let local = if let Some(l) = LocalRepo::open(&self.cache_root, id)? {
-            l
-        } else {
-            let format = parse_object_format(&manifest.object_format);
-            LocalRepo::init(&self.cache_root, id, format)?
+        // Open or init local repo (LocalRepo joins owner/name.git onto the root). A local copy
+        // of another incarnation (a repository removed and created again at this path) is
+        // discarded, never synced forward.
+        let format = parse_object_format(&manifest.object_format);
+        let local = match LocalRepo::open(&self.cache_root, id)? {
+            Some(l) if load_state(l.path()).incarnation == manifest.incarnation => l,
+            Some(_) => {
+                discard_local_dir(&id.local_dir(&self.cache_root))?;
+                LocalRepo::init(&self.cache_root, id, format)?
+            }
+            None => LocalRepo::init(&self.cache_root, id, format)?,
         };
 
         // Load state
         let mut state = load_state(local.path());
+        state.incarnation.clone_from(&manifest.incarnation);
         // A persisted readiness counter is not evidence that inherited files
         // are intact. Reconcile nonempty inventories once after process open.
         state.packs_revision = 0;
@@ -152,124 +201,236 @@ impl Registry {
         Ok(handle)
     }
 
-    /// Delete a repository: every object under its store prefix, the cached
-    /// handle and the local copy. Err(NotFound) if the manifest does not exist.
-    /// Other instances notice on their next freshness check (manifest GET -> 404).
-    pub async fn delete(&self, id: &RepoId) -> Result<(), WalError> {
-        let prefixed = Prefixed::new(self.store.clone(), id.store_prefix());
-        if get_message::<Manifest>(&prefixed, keys::MANIFEST)
-            .await?
-            .is_none()
-        {
-            return Err(WalError::NotFound);
+    /// The cached handle, unless a sync found its repository gone (then it is dropped).
+    fn cached(&self, id: &RepoId) -> Option<Arc<RepoHandle>> {
+        let h = self.repos.get(id)?.clone();
+        if h.gone.load(std::sync::atomic::Ordering::SeqCst) {
+            self.repos.remove_if(id, |_, v| Arc::ptr_eq(v, &h));
+            return None;
         }
-        // Drop the handle first so no request on this instance publishes into a
-        // prefix that is being removed; in-flight requests hold their own Arc.
+        Some(h)
+    }
+
+    /// Remove a repository: replace its manifest with a tombstone (a CAS on the version read).
+    /// The manifest is never deleted and no object is deleted here: S3 has no conditional
+    /// DELETE, and a DELETE that reached the bucket late could remove a newer repository's
+    /// data. The removed repository's objects are unreferenced garbage for a sweep.
+    /// Err(NotFound) if there is no repository (absent or already a tombstone).
+    pub async fn delete(&self, id: &RepoId) -> Result<(), WalError> {
+        let root = Prefixed::new(self.store.clone(), id.store_prefix());
+        let gate = self.opening.entry(id.clone()).or_default().clone();
+        let _g = gate.lock().await;
+        // Drop the handle so no request on this instance publishes into it; in-flight requests
+        // hold their own Arc, and their CAS fails once the tombstone is there.
         self.repos.remove(id);
         self.invalidate_listing();
-        // Manifest first: it is the linearization point, so the repo disappears
-        // atomically for readers; remaining objects are unreferenced garbage.
-        prefixed.delete(keys::MANIFEST, None).await?;
-        let mut after: Option<String> = None;
-        loop {
-            let mut stream = prefixed.list("", after.as_deref());
-            let mut last = None;
-            while let Some(res) = stream.next().await {
-                let m = res?;
-                prefixed.delete(&m.key, None).await?;
-                last = Some(m.key);
-            }
-            match last {
-                Some(k) => after = Some(k),
-                None => break,
-            }
-        }
-        let local_dir = id.local_dir(&self.cache_root);
-        if local_dir.exists() {
-            tokio::fs::remove_dir_all(&local_dir)
+        let mut ours: Option<String> = None;
+        let mut removed = false;
+        for _ in 0..8 {
+            // Presence, not contents: a repository whose manifest does not decode is damaged,
+            // and must still be removable.
+            let Some(head) = root.head(keys::MANIFEST).await? else {
+                return Err(WalError::NotFound);
+            };
+            let current = get_message::<Manifest>(&root, keys::MANIFEST)
                 .await
-                .map_err(WalError::Io)?;
+                .ok()
+                .flatten()
+                .map(|(_, m)| m);
+            if current.as_ref().is_some_and(|m| m.removed) {
+                // Ours (a lost reply), or someone else's removal: either way it is gone.
+                if ours.is_some() && current.as_ref().map(|m| &m.incarnation) == ours.as_ref() {
+                    removed = true;
+                    break;
+                }
+                return Err(WalError::NotFound);
+            }
+            let incarnation = current
+                .as_ref()
+                .map(|m| m.incarnation.clone())
+                .unwrap_or_default();
+            if ours.as_ref().is_some_and(|o| *o != incarnation) {
+                // Another repository at this path since we started: not ours to remove.
+                return Err(WalError::NotFound);
+            }
+            ours = Some(incarnation.clone());
+            let tombstone = Manifest {
+                format_version: WAL_FORMAT_VERSION,
+                repo: id.to_string(),
+                incarnation,
+                removed: true,
+                revision: current.as_ref().map_or(1, |m| m.revision + 1),
+                updated_at: Some(walgit_proto::time::now()),
+                writer: crate::handle::instance_id(),
+                ..Default::default()
+            };
+            // A failure is decided by the next read (ours landed, someone moved it, or retry).
+            if root
+                .put(
+                    keys::MANIFEST,
+                    PutBody::Bytes(bytes::Bytes::from(tombstone.encode_to_vec())),
+                    PutMode::Update(head.version).into(),
+                )
+                .await
+                .is_ok()
+            {
+                removed = true;
+                break;
+            }
         }
+        if !removed {
+            return Err(WalError::Retry { attempts: 8 });
+        }
+        self.repos.remove(id);
+        self.invalidate_listing();
+        discard_local_dir(&id.local_dir(&self.cache_root))?;
         Ok(())
     }
 
-    /// CAS-create manifest.pb (`PutMode::Create`). Err(AlreadyExists) on 412.
+    /// Create an empty repository. Err(AlreadyExists) if one exists.
     pub async fn create(
         &self,
         id: &RepoId,
         format: ObjectFormat,
     ) -> Result<Arc<RepoHandle>, WalError> {
-        if let Some(h) = self.repos.get(id) {
-            return Ok(h.clone());
-        }
-        let gate = self.opening.entry(id.clone()).or_default().clone();
-        let _g = gate.lock().await;
-        if let Some(h) = self.repos.get(id) {
-            return Ok(h.clone());
-        }
+        self.create_with(id, format, None).await
+    }
 
-        let prefix = id.store_prefix();
-        let prefixed = Prefixed::new(self.store.clone(), prefix);
+    /// Create a repository, optionally with initial content (a pack and the refs to set), in
+    /// **one** manifest write: the pack and the first log segment are uploaded first, then the
+    /// manifest is created (or a tombstone taken over) with a CAS. Before that write nothing is
+    /// visible; after it the whole repository is. Err(AlreadyExists) if one exists.
+    pub async fn create_with(
+        &self,
+        id: &RepoId,
+        format: ObjectFormat,
+        initial: Option<Initial>,
+    ) -> Result<Arc<RepoHandle>, WalError> {
+        // Never hand back a cached handle: the bucket decides whether the repository exists.
+        // (The open gate is not held while uploading: a create that hangs must not block reads
+        // of this path; it is taken below to install the local copy.)
+        self.repos.remove(id);
 
-        // Create manifest with PutMode::Create
-        let manifest = Manifest {
+        let prefixed = Prefixed::new(self.store.clone(), id.store_prefix());
+        let (mode, revision) = match get_message::<Manifest>(&prefixed, keys::MANIFEST).await {
+            Ok(None) => (PutMode::Create, 1),
+            Ok(Some((meta, m))) if m.removed => (PutMode::Update(meta.version), m.revision + 1),
+            // Live, or present but undecodable (a damaged repository still exists).
+            Ok(Some(_)) | Err(walgit_store::coord::CoordError::Decode(_)) => {
+                return Err(WalError::AlreadyExists);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let incarnation = uuid::Uuid::new_v4().simple().to_string();
+        let writer = crate::handle::instance_id();
+        let mut manifest = Manifest {
             format_version: WAL_FORMAT_VERSION,
             repo: id.to_string(),
             object_format: format.as_str().to_string(),
-            head_seq: 0,
-            min_seq: 0,
-            checkpoint: None,
-            log_segments: vec![],
-            packs: vec![],
             updated_at: Some(walgit_proto::time::now()),
-            writer: crate::handle::instance_id(),
-            revision: 1,
-            settings: None,
-            retired_packs: Vec::new(),
+            writer: writer.clone(),
+            revision,
+            incarnation: incarnation.clone(),
+            ..Default::default()
         };
+        if let Some(init) = &initial {
+            let pack_ref = init.pack.as_ref().map(|p| {
+                let mut r = crate::publish::pack_ref_from_ingested(p, 1);
+                r.published_at = Some(walgit_proto::time::now());
+                r
+            });
+            if let Some(p) = &init.pack {
+                crate::publish::upload_pack(&prefixed, p).await?;
+            }
+            let entry = crate::publish::build_initial_entry(pack_ref.clone(), &init.txn, &writer);
+            let slot = crate::publish::write_log_segment(&prefixed, 0, |_| {
+                walgit_proto::frame::encode_entries(std::iter::once(&entry))
+            })
+            .await?;
+            manifest.head_seq = 1;
+            manifest.packs.extend(pack_ref);
+            manifest.log_segments.push(walgit_proto::v1::LogSegmentRef {
+                key: slot.key,
+                first_seq: 1,
+                last_seq: 1,
+                size: slot.bytes.len() as u64,
+                sealed: true,
+            });
+        }
 
-        let buf = manifest.encode_to_vec();
-        match prefixed
+        let put = prefixed
             .put(
                 keys::MANIFEST,
-                PutBody::Bytes(bytes::Bytes::from(buf)),
-                PutMode::Create.into(),
+                PutBody::Bytes(bytes::Bytes::from(manifest.encode_to_vec())),
+                mode.into(),
             )
-            .await
+            .await;
+        let version = match put {
+            Ok(meta) => meta.version,
+            // Any failure is decided from the bucket: our incarnation there means ours landed.
+            Err(error) => match get_message::<Manifest>(&prefixed, keys::MANIFEST).await? {
+                Some((meta, m)) if m.incarnation == incarnation => meta.version,
+                Some(_) if matches!(error, StoreError::PreconditionFailed { .. }) => {
+                    return Err(WalError::AlreadyExists);
+                }
+                _ => return Err(WalError::Store(error)),
+            },
+        };
+        self.invalidate_listing();
+
+        let gate = self.opening.entry(id.clone()).or_default().clone();
+        let _g = gate.lock().await;
+        // An open on this instance may have got there first (it read our manifest).
+        if let Some(h) = self.cached(id)
+            && h.manifest().incarnation == incarnation
         {
-            Ok(meta) => {
-                // Init local repo
-                let local = LocalRepo::init(&self.cache_root, id, format)?;
-
-                let state = RepoState {
-                    manifest_version: Some(meta.version.as_str().to_string()),
-                    revision: manifest.revision,
-                    packs_revision: manifest.revision,
-                    ..Default::default()
-                };
-                save_state(local.path(), &state)?;
-
-                let handle = RepoHandle::new(
-                    id.clone(),
-                    local,
-                    prefixed,
-                    self.cfg.clone(),
-                    manifest,
-                    Some(meta.version),
-                    state,
-                    self.tasks.clone(),
-                    self.blocks.clone(),
-                );
-                let handle = Arc::new(handle);
-                handle.set_self_arc(handle.clone());
-
-                self.repos.insert(id.clone(), handle.clone());
-                self.invalidate_listing();
-                Ok(handle)
-            }
-            Err(StoreError::PreconditionFailed { .. }) => Err(WalError::AlreadyExists),
-            Err(e) => Err(WalError::Store(e)),
+            return Ok(h);
         }
+        // The local copy starts empty; the initial pack and refs enter it only now that the
+        // bucket has them. If that fails, the state says so and the first sync fills it in.
+        self.repos.remove(id);
+        discard_local_dir(&id.local_dir(&self.cache_root))?;
+        let local = LocalRepo::init(&self.cache_root, id, format)?;
+        let mut state = RepoState {
+            incarnation,
+            ..Default::default()
+        };
+        let installed = match &initial {
+            None => true,
+            Some(init) => {
+                let pack_ok = match &init.pack {
+                    Some(p) => local
+                        .install_pack(&p.pack_path, &p.idx_path, &[])
+                        .await
+                        .is_ok(),
+                    None => true,
+                };
+                pack_ok && local.apply_ref_txn(&init.txn, false).is_ok()
+            }
+        };
+        if installed {
+            state.manifest_version = Some(version.as_str().to_string());
+            state.applied_seq = manifest.head_seq;
+            state.revision = manifest.revision;
+            state.packs_revision = manifest.revision;
+        }
+        save_state(local.path(), &state)?;
+        let known = installed.then(|| version.clone());
+        let handle = RepoHandle::new(
+            id.clone(),
+            local,
+            prefixed,
+            self.cfg.clone(),
+            manifest,
+            known,
+            state,
+            self.tasks.clone(),
+            self.blocks.clone(),
+        );
+        let handle = Arc::new(handle);
+        handle.set_self_arc(handle.clone());
+        self.repos.insert(id.clone(), handle.clone());
+        Ok(handle)
     }
 
     /// Open or create.
@@ -337,7 +498,16 @@ impl Registry {
                 let store = self.store.clone();
                 async move {
                     let key = format!("{}{}", id.store_prefix(), keys::MANIFEST);
-                    store.head(&key).await.map(|m| m.map(|_| id))
+                    // Read, not HEAD: a tombstone is present but is not a repository. A manifest
+                    // that does not decode is a damaged repository, still listed.
+                    match walgit_store::ObjectStoreExt::get_bytes(store.as_ref(), &key).await {
+                        Ok(Some((_, bytes))) => {
+                            let removed = Manifest::decode(bytes.as_ref()).is_ok_and(|m| m.removed);
+                            Ok((!removed).then_some(id))
+                        }
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(e),
+                    }
                 }
             })
             .buffer_unordered(32)
