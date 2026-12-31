@@ -668,7 +668,7 @@ async fn test_compact_replays_on_other_registry() {
             store
                 .head(&format!(
                     "{}{}",
-                    id.store_prefix(),
+                    objects_prefix(&store, &id).await,
                     walgit_proto::keys::pack_key(&checksum)
                 ))
                 .await
@@ -1619,7 +1619,7 @@ async fn test_annotate_pack_retrofits_commit_graph() {
         store
             .head(&format!(
                 "{}{}",
-                id.store_prefix(),
+                objects_prefix(&store, &id).await,
                 walgit_proto::keys::commit_graph_key(&pushed.checksum)
             ))
             .await
@@ -2308,7 +2308,7 @@ async fn test_repo_settings_bundle_removal_replays_without_losing_overrides() {
     let mut manifest = walgit_proto::v1::Manifest::decode(bytes.as_ref()).unwrap();
     manifest.settings.as_mut().unwrap().toml = saved.clone();
     let segment = &mut manifest.log_segments[0];
-    let lkey = format!("{}{}", id.store_prefix(), segment.key);
+    let lkey = format!("{}{}", objects_prefix(&store, &id).await, segment.key);
     let (_, bytes) = store.get_bytes(&lkey).await.unwrap().unwrap();
     let (mut entries, _) = walgit_proto::frame::decode_entries(&bytes).unwrap();
     entries[0].settings.as_mut().unwrap().toml = saved.clone();
@@ -2515,7 +2515,7 @@ async fn test_first_state_time_uses_the_checkpoint_when_early_entries_are_untime
         .await
         .unwrap();
     let seg = m.log_segments.iter().find(|s| s.first_seq == 2).unwrap();
-    let lkey = format!("{}{}", id.store_prefix(), seg.key);
+    let lkey = format!("{}{}", objects_prefix(&store, &id).await, seg.key);
     let (_, bytes) = store.get_bytes(&lkey).await.unwrap().unwrap();
     let (mut entries, _) = walgit_proto::frame::decode_entries(&bytes).unwrap();
     for e in &mut entries {
@@ -2616,7 +2616,7 @@ async fn test_checkpoint_times_come_from_the_object_when_the_ref_has_none() {
         cp.created_at = None;
         cp.first_state_at = None;
         cp.as_of = None;
-        format!("{}{}", id.store_prefix(), cp.key)
+        format!("{}{}", objects_prefix(&store, &id).await, cp.key)
     };
     store
         .put_bytes(&mkey, m.encode_to_vec(), walgit_store::PutMode::Overwrite)
@@ -2987,4 +2987,27 @@ async fn readiness_carries_only_proven_inventory_and_rechecks_revision_only_rest
         reopened.packs_ready(),
         "reconciliation must settle at the held revision"
     );
+}
+
+/// Where a repository's objects live: its incarnation's subtree (layout 1), else directly
+/// under the repository prefix.
+async fn objects_prefix(
+    store: &std::sync::Arc<walgit_store::memory::MemoryStore>,
+    id: &RepoId,
+) -> String {
+    use prost::Message as _;
+    use walgit_store::ObjectStoreExt as _;
+    let m = store
+        .get_bytes(&format!(
+            "{}{}",
+            id.store_prefix(),
+            walgit_proto::keys::MANIFEST
+        ))
+        .await
+        .unwrap()
+        .map(|(_, b)| walgit_proto::v1::Manifest::decode(b).unwrap());
+    match m {
+        Some(m) if m.layout == 1 => format!("{}i/{}/", id.store_prefix(), m.incarnation),
+        _ => id.store_prefix(),
+    }
 }

@@ -2,11 +2,10 @@
 //! starts with the producer; final retirement also verifies indexed conservation
 //! and current-tip membership against each captured CAS basis.
 use crate::{CoverageSnapshot, RepoHandle, WalError};
-use prost::Message;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use walgit_proto::v1::{Manifest, PackAudience, PackGroupCoverage, PackKind, PackRef};
-use walgit_store::{ObjectStore, PutBody, PutMode, StoreError};
+use walgit_store::{PutMode, StoreError};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PackClassification {
@@ -330,15 +329,7 @@ impl RepoHandle {
             updated.updated_at = Some(walgit_proto::time::now());
             updated.writer = crate::handle::instance_id();
             let mode = version.map_or(PutMode::Create, PutMode::Update);
-            match self
-                .store
-                .put(
-                    walgit_proto::keys::MANIFEST,
-                    PutBody::Bytes(updated.encode_to_vec().into()),
-                    mode.into(),
-                )
-                .await
-            {
+            match crate::publish::cas_manifest(&self.store, &current, &updated, mode).await {
                 Ok(meta) => {
                     let _sync = self.sync_mutex.lock().await;
                     if self.adopt_manifest(Arc::new(updated.clone()), meta.version.clone()) {
@@ -378,7 +369,7 @@ impl RepoHandle {
     ) -> Result<u64, WalError> {
         use crate::publish::{ClaimOutcome, claim_log_slot, drop_own_slot, sweep_burned};
         use walgit_proto::v1::{EntryKind, LogEntry, LogSegmentRef};
-        use walgit_proto::{frame, keys, time};
+        use walgit_proto::{frame, time};
         if inputs.is_empty() || outputs.is_empty() || inputs.len() > 4096 || outputs.len() > 4096 {
             return Err(invalid(
                 "replacement needs bounded, nonempty input/output sets",
@@ -519,14 +510,7 @@ impl RepoHandle {
                 sealed: true,
             });
             let mode = version.map_or(PutMode::Create, PutMode::Update);
-            let result = self
-                .store
-                .put(
-                    keys::MANIFEST,
-                    PutBody::Bytes(updated.encode_to_vec().into()),
-                    mode.into(),
-                )
-                .await;
+            let result = crate::publish::cas_manifest(&self.store, &current, &updated, mode).await;
             let committed =
                 match crate::publish::resolve_cas(&self.store, &slot, result, updated).await {
                     crate::publish::CasOutcome::Committed(m, v) => Some((*m, v)),

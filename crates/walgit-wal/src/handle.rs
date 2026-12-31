@@ -1215,6 +1215,12 @@ impl RepoHandle {
     }
 
     /// Write checkpoint at current head.
+    /// Make a repository created with `Registry::create_pending` visible (one manifest CAS).
+    /// A no-op for a repository that is not pending.
+    pub async fn seal_create(&self) -> Result<(), WalError> {
+        crate::publish::seal_create_impl(self).await
+    }
+
     pub async fn write_checkpoint(&self) -> Result<walgit_proto::v1::CheckpointRef, WalError> {
         crate::checkpoint::write_checkpoint_impl(self).await
     }

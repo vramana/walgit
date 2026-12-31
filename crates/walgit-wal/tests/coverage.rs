@@ -29,6 +29,20 @@ fn pack(n: u8) -> PackRef {
         ..Default::default()
     }
 }
+/// Where the repository's objects live: its incarnation's subtree for repositories created
+/// with layouts, else directly under the repository prefix.
+async fn obj_prefix(store: &Arc<MemoryStore>) -> String {
+    let manifest = store
+        .get_bytes(&format!("{}manifest.pb", id().store_prefix()))
+        .await
+        .unwrap()
+        .map(|(_, b)| Manifest::decode(b).unwrap());
+    match manifest {
+        Some(m) if m.layout == 1 => format!("{}i/{}/", id().store_prefix(), m.incarnation),
+        _ => id().store_prefix(),
+    }
+}
+
 async fn seed(store: &Arc<MemoryStore>, manifest: &Manifest) {
     store
         .put_bytes(
@@ -125,7 +139,7 @@ async fn real_pack(store: &Arc<MemoryStore>, blobs: &[&str]) -> PackRef {
     for (ext, bytes) in [("pack", pack), ("idx", index)] {
         store
             .put_bytes(
-                &format!("{}wal/{checksum}.{ext}", id().store_prefix()),
+                &format!("{}wal/{checksum}.{ext}", obj_prefix(store).await),
                 bytes,
                 PutMode::Overwrite,
             )
@@ -149,7 +163,7 @@ async fn seed_next_refs(store: &Arc<MemoryStore>, h: &RepoHandle, refs: Vec<Ref>
     let refs_key = format!("checkpoints/{seq}/refs.pb");
     store
         .put_bytes(
-            &format!("{}{refs_key}", id().store_prefix()),
+            &format!("{}{refs_key}", obj_prefix(store).await),
             snapshot.encode_to_vec(),
             PutMode::Create,
         )
@@ -322,7 +336,7 @@ async fn exact_snapshot_is_not_authority_until_cas_and_corruption_is_rejected() 
     assert_eq!(second.manifest().packs[0].group_coverages.len(), 1);
     store
         .put_bytes(
-            &format!("{}{}", id().store_prefix(), snapshot.key()),
+            &format!("{}{}", obj_prefix(&store).await, snapshot.key()),
             b"corrupt".to_vec(),
             PutMode::Overwrite,
         )
@@ -449,7 +463,7 @@ async fn old_checkpoint_uses_its_committed_custom_key_including_sha256_placehold
     ] {
         store
             .put_bytes(
-                &format!("{}{key}", id().store_prefix()),
+                &format!("{}{key}", obj_prefix(&store).await),
                 bytes,
                 PutMode::Create,
             )

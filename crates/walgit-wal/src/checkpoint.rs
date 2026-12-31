@@ -229,21 +229,12 @@ async fn write_checkpoint_inner(handle: &RepoHandle) -> Result<CheckpointRef, Wa
         updated.writer = writer.clone();
         updated.revision += 1;
 
-        let buf = updated.encode_to_vec();
         let mode = match &known_version {
             Some(v) => PutMode::Update(v.clone()),
             None => PutMode::Create,
         };
 
-        match handle
-            .store
-            .put(
-                keys::MANIFEST,
-                PutBody::Bytes(bytes::Bytes::from(buf)),
-                mode.into(),
-            )
-            .await
-        {
+        match crate::publish::cas_manifest(&handle.store, &current_manifest, &updated, mode).await {
             Ok(meta) => {
                 let _sync = handle.sync_mutex.lock().await;
                 if !handle.adopt_manifest(Arc::new(updated.clone()), meta.version.clone()) {

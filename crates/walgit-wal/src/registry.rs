@@ -49,6 +49,7 @@ pub struct EvictReport {
 impl Registry {
     pub fn new(store: DynStore, cfg: Arc<walgit_config::Config>) -> Arc<Self> {
         let cache_root = cfg.cache.dir.clone();
+        remove_discarded_dirs(&cache_root);
         let blocks = crate::remote::BlockCache::new(cfg.cache.remote_block_bytes.as_u64());
         Arc::new(Registry {
             store,
@@ -80,6 +81,16 @@ impl Registry {
 
     /// Open an existing repo. Err(NotFound) if manifest.pb absent.
     pub async fn open(&self, id: &RepoId) -> Result<Arc<RepoHandle>, WalError> {
+        self.open_inner(id, false).await
+    }
+
+    /// [`open`](Self::open) that also opens a repository whose create is still pending
+    /// (verifying a copy before it is sealed). Never caches the handle.
+    pub async fn open_any(&self, id: &RepoId) -> Result<Arc<RepoHandle>, WalError> {
+        self.open_inner(id, true).await
+    }
+
+    async fn open_inner(&self, id: &RepoId, pending_ok: bool) -> Result<Arc<RepoHandle>, WalError> {
         // Every request that touches a repo goes through here: tag the
         // enclosing `http.request` span (no-op outside one).
         tracing::Span::current().record("repo", tracing::field::display(id));
@@ -102,6 +113,11 @@ impl Registry {
         };
 
         crate::validate_manifest(&manifest)?;
+        if manifest.pending_create && !pending_ok {
+            // Being created (or a create that never finished): not a repository yet.
+            return Err(WalError::NotFound);
+        }
+        let prefixed = repo_store(&self.store, id, &manifest);
 
         // Open or init local repo (LocalRepo joins owner/name.git onto the root). A local copy
         // made for another incarnation of this path (the repository was removed and created
@@ -157,7 +173,9 @@ impl Registry {
             let mut state = handle.state.lock();
             state.packs_revision = state.revision;
         }
-        self.repos.insert(id.clone(), handle.clone());
+        if !pending_ok {
+            self.repos.insert(id.clone(), handle.clone());
+        }
         Ok(handle)
     }
 
@@ -165,26 +183,49 @@ impl Registry {
     /// handle and the local copy. Err(NotFound) if the manifest does not exist.
     /// Other instances notice on their next freshness check (manifest GET -> 404).
     pub async fn delete(&self, id: &RepoId) -> Result<(), WalError> {
-        let prefixed = Prefixed::new(self.store.clone(), id.store_prefix());
+        let root = Prefixed::new(self.store.clone(), id.store_prefix());
         // Presence, not contents: a repository whose manifest does not decode must still be
         // removable.
-        if prefixed.head(keys::MANIFEST).await?.is_none() {
+        let Some(meta) = root.head(keys::MANIFEST).await? else {
             return Err(WalError::NotFound);
-        }
+        };
+        // What to remove after the manifest: this incarnation's subtree (layout 1), or the
+        // flat objects of an older repository, never another incarnation's `i/` subtree.
+        let manifest = get_message::<Manifest>(&root, keys::MANIFEST)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, m)| m);
         // Drop the handle first so no request on this instance publishes into a
         // prefix that is being removed; in-flight requests hold their own Arc.
         self.repos.remove(id);
         self.invalidate_listing();
         // Manifest first: it is the linearization point, so the repo disappears
-        // atomically for readers; remaining objects are unreferenced garbage.
-        prefixed.delete(keys::MANIFEST, None).await?;
+        // atomically for readers; remaining objects are unreferenced garbage. Conditional on
+        // the version we looked at: a manifest another create put there since is not ours.
+        match root.delete(keys::MANIFEST, Some(meta.version)).await {
+            Ok(()) => {}
+            Err(StoreError::NotFound { .. } | StoreError::PreconditionFailed { .. }) => {
+                return Err(WalError::NotFound);
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let objects = match &manifest {
+            Some(m) if m.layout == LAYOUT_INCARNATION => repo_store(&self.store, id, m),
+            _ => root.clone(),
+        };
+        let flat = manifest
+            .as_ref()
+            .is_none_or(|m| m.layout != LAYOUT_INCARNATION);
         let mut after: Option<String> = None;
         loop {
-            let mut stream = prefixed.list("", after.as_deref());
+            let mut stream = objects.list("", after.as_deref());
             let mut last = None;
             while let Some(res) = stream.next().await {
                 let m = res?;
-                prefixed.delete(&m.key, None).await?;
+                if !(flat && m.key.starts_with(INCARNATIONS_DIR)) {
+                    objects.delete(&m.key, None).await?;
+                }
                 last = Some(m.key);
             }
             match last {
@@ -208,6 +249,27 @@ impl Registry {
         id: &RepoId,
         format: ObjectFormat,
     ) -> Result<Arc<RepoHandle>, WalError> {
+        self.create_inner(id, format, false).await
+    }
+
+    /// Create a repository that stays invisible (`pending_create`: `open` answers `NotFound`
+    /// everywhere) until the returned handle's [`RepoHandle::seal_create`]. Populate it in
+    /// between; a create that fails or is abandoned is never seen half done, and is taken
+    /// over by the next create of this path.
+    pub async fn create_pending(
+        &self,
+        id: &RepoId,
+        format: ObjectFormat,
+    ) -> Result<Arc<RepoHandle>, WalError> {
+        self.create_inner(id, format, true).await
+    }
+
+    async fn create_inner(
+        &self,
+        id: &RepoId,
+        format: ObjectFormat,
+        pending: bool,
+    ) -> Result<Arc<RepoHandle>, WalError> {
         if let Some(h) = self.repos.get(id) {
             return Ok(h.clone());
         }
@@ -217,10 +279,6 @@ impl Registry {
             return Ok(h.clone());
         }
 
-        let prefix = id.store_prefix();
-        let prefixed = Prefixed::new(self.store.clone(), prefix);
-
-        // Create manifest with PutMode::Create
         let incarnation = uuid::Uuid::new_v4().simple().to_string();
         let manifest = Manifest {
             format_version: WAL_FORMAT_VERSION,
@@ -237,24 +295,39 @@ impl Registry {
             settings: None,
             retired_packs: Vec::new(),
             incarnation: incarnation.clone(),
+            layout: LAYOUT_INCARNATION,
+            pending_create: pending,
         };
-
-        let buf = manifest.encode_to_vec();
+        let prefixed = repo_store(&self.store, id, &manifest);
+        let buf = bytes::Bytes::from(manifest.encode_to_vec());
         let created = match prefixed
             .put(
                 keys::MANIFEST,
-                PutBody::Bytes(bytes::Bytes::from(buf)),
+                PutBody::Bytes(buf.clone()),
                 PutMode::Create.into(),
             )
             .await
         {
-            // A 412 may be our own create, landed with its response lost (a retried request
-            // then finds the object present): the incarnation says whose manifest it is.
             Err(StoreError::PreconditionFailed { .. }) => {
                 match get_message::<Manifest>(&prefixed, keys::MANIFEST).await {
+                    // Our own create, landed with its response lost (a retried request then
+                    // finds the object present): the incarnation says whose manifest it is.
                     Ok(Some((meta, m))) if m.incarnation == incarnation => {
                         tracing::warn!(repo = %id, "manifest create answered 412 but the manifest is ours");
                         Ok(meta)
+                    }
+                    // A create that never finished: not a repository. Take it over (CAS on
+                    // the version we read: a create racing us wins or loses cleanly). Its
+                    // objects live in its own incarnation's subtree, unreferenced from now on.
+                    Ok(Some((meta, m))) if m.pending_create => {
+                        tracing::warn!(repo = %id, abandoned = %m.incarnation, "taking over an unfinished create");
+                        prefixed
+                            .put(
+                                keys::MANIFEST,
+                                PutBody::Bytes(buf),
+                                PutMode::Update(meta.version).into(),
+                            )
+                            .await
                     }
                     _ => Err(StoreError::PreconditionFailed {
                         key: keys::MANIFEST.into(),
@@ -556,4 +629,43 @@ fn discard_local_dir(dir: &std::path::Path) -> Result<(), WalError> {
     std::fs::rename(dir, &aside)?;
     std::fs::remove_dir_all(&aside)?;
     Ok(())
+}
+
+/// `Manifest.layout`: objects under `i/<incarnation>/` (everything but the manifest).
+pub const LAYOUT_INCARNATION: u32 = 1;
+/// Where incarnation subtrees live under a repository prefix.
+pub const INCARNATIONS_DIR: &str = "i/";
+
+/// The store a repository's handle uses: the manifest at the repository prefix, everything
+/// else in its incarnation's subtree (layout 1) or directly under the prefix (older ones).
+pub fn repo_store(store: &DynStore, id: &RepoId, manifest: &Manifest) -> Prefixed {
+    if manifest.layout == LAYOUT_INCARNATION && !manifest.incarnation.is_empty() {
+        Prefixed::with_pinned(
+            store.clone(),
+            id.store_prefix(),
+            &format!("{INCARNATIONS_DIR}{}/", manifest.incarnation),
+            keys::MANIFEST,
+        )
+    } else {
+        Prefixed::new(store.clone(), id.store_prefix())
+    }
+}
+
+/// Remove `<owner>/<name>.discarded-*` directories under `root`: local copies set aside by
+/// [`discard_local_dir`] whose removal a crash interrupted.
+fn remove_discarded_dirs(root: &std::path::Path) {
+    let Ok(owners) = std::fs::read_dir(root) else {
+        return;
+    };
+    for owner in owners.filter_map(Result::ok) {
+        let Ok(entries) = std::fs::read_dir(owner.path()) else {
+            continue;
+        };
+        for e in entries.filter_map(Result::ok) {
+            if e.file_name().to_string_lossy().contains(".discarded-") {
+                tracing::info!(path = %e.path().display(), "removing a local copy discarded before a restart");
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
 }

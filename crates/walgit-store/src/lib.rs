@@ -327,13 +327,37 @@ pub type DynStore = Arc<dyn ObjectStore>;
 pub struct Prefixed {
     inner: DynStore,
     prefix: Arc<str>,
+    /// `(root, key)`: this one key lives at `root + key` instead of under `prefix` (a
+    /// repository's manifest stays at a fixed place while its objects live in a subtree).
+    pinned: Option<(Arc<str>, &'static str)>,
 }
 
 impl Prefixed {
     pub fn new(inner: DynStore, prefix: impl Into<Arc<str>>) -> Self {
         let prefix: Arc<str> = prefix.into();
         debug_assert!(prefix.is_empty() || prefix.ends_with('/'));
-        Prefixed { inner, prefix }
+        Prefixed {
+            inner,
+            prefix,
+            pinned: None,
+        }
+    }
+    /// Keys under `subtree` (relative to `root`), except `pinned_key`, which stays at
+    /// `root + pinned_key`.
+    pub fn with_pinned(
+        inner: DynStore,
+        root: impl Into<Arc<str>>,
+        subtree: &str,
+        pinned_key: &'static str,
+    ) -> Self {
+        let root: Arc<str> = root.into();
+        debug_assert!(root.is_empty() || root.ends_with('/'));
+        debug_assert!(subtree.ends_with('/'));
+        Prefixed {
+            inner,
+            prefix: format!("{root}{subtree}").into(),
+            pinned: Some((root, pinned_key)),
+        }
     }
     pub fn prefix(&self) -> &str {
         &self.prefix
@@ -342,13 +366,21 @@ impl Prefixed {
         &self.inner
     }
     fn full(&self, key: &str) -> String {
-        let mut s = String::with_capacity(self.prefix.len() + key.len());
-        s.push_str(&self.prefix);
+        let base: &str = match &self.pinned {
+            Some((root, pinned)) if key == *pinned => root,
+            _ => &self.prefix,
+        };
+        let mut s = String::with_capacity(base.len() + key.len());
+        s.push_str(base);
         s.push_str(key);
         s
     }
     fn strip(&self, mut meta: ObjectMeta) -> ObjectMeta {
         if let Some(rest) = meta.key.strip_prefix(&*self.prefix) {
+            meta.key = rest.to_owned();
+        } else if let Some((root, _)) = &self.pinned
+            && let Some(rest) = meta.key.strip_prefix(&**root)
+        {
             meta.key = rest.to_owned();
         }
         meta

@@ -335,6 +335,137 @@ pub(crate) async fn claim_log_slot(
     }
 }
 
+// ---- the one way a manifest is written ----
+
+/// Every object `m` references, with its size when the manifest records it.
+pub(crate) fn referenced(m: &Manifest) -> std::collections::BTreeMap<String, Option<u64>> {
+    let mut out = std::collections::BTreeMap::new();
+    let sized = |n: u64| (n > 0).then_some(n);
+    for p in &m.packs {
+        out.insert(keys::pack_key(&p.checksum), sized(p.pack_size));
+        out.insert(keys::idx_key(&p.checksum), sized(p.idx_size));
+        if p.has_rev {
+            out.insert(keys::rev_key(&p.checksum), None);
+        }
+        if p.has_bitmap {
+            out.insert(keys::bitmap_key(&p.checksum), None);
+        }
+        if p.has_commit_graph {
+            out.insert(keys::commit_graph_key(&p.checksum), None);
+        }
+    }
+    for seg in &m.log_segments {
+        out.insert(seg.key.clone(), sized(seg.size));
+    }
+    if let Some(cp) = &m.checkpoint {
+        out.insert(cp.key.clone(), None);
+        if !cp.refs_key.is_empty() {
+            out.insert(cp.refs_key.clone(), None);
+        }
+    }
+    out
+}
+
+/// Write `updated` as the manifest (`mode`: the CAS), after confirming that every object it
+/// references and `before` did not is in the bucket at the expected size. This is the one
+/// way a manifest is written: an acknowledged PUT is not taken on trust (a lost or swallowed
+/// write, a delete racing us), so the manifest never points at what the bucket lacks.
+/// Failing the confirmation never writes the manifest; the caller sees a non-412 error and
+/// resolves it like any other (`resolve_cas`).
+pub(crate) async fn cas_manifest(
+    store: &Prefixed,
+    before: &Manifest,
+    updated: &Manifest,
+    mode: PutMode,
+) -> Result<walgit_store::ObjectMeta, StoreError> {
+    let old = referenced(before);
+    let new: Vec<(String, Option<u64>)> = referenced(updated)
+        .into_iter()
+        .filter(|(k, _)| !old.contains_key(k))
+        .collect();
+    let checks = futures::future::join_all(new.iter().map(|(key, size)| async move {
+        match store.head(key).await {
+            Ok(Some(meta)) => match size {
+                Some(want) if meta.size != *want => Err(format!(
+                    "{key} is {} bytes in the bucket, {want} expected",
+                    meta.size
+                )),
+                _ => Ok(()),
+            },
+            Ok(None) => Err(format!("{key} is not in the bucket")),
+            Err(e) => Err(format!("{key}: {e}")),
+        }
+    }))
+    .await;
+    let problems: Vec<String> = checks.into_iter().filter_map(Result::err).collect();
+    if !problems.is_empty() {
+        tracing::error!(problems = ?problems, "refusing to commit a manifest that references objects the bucket does not hold");
+        return Err(StoreError::Other(anyhow::anyhow!(
+            "refusing to commit the manifest: {}",
+            problems.join("; ")
+        )));
+    }
+    let meta = store
+        .put(
+            keys::MANIFEST,
+            PutBody::Bytes(bytes::Bytes::from(updated.encode_to_vec())),
+            mode.into(),
+        )
+        .await?;
+    // An acknowledged PUT is not proof either: read the version back. If it differs (the
+    // write was lost, or another writer has already moved on top of ours) the outcome is
+    // decided like any ambiguous one, by looking for our contents (`resolve_cas`).
+    match store.head(keys::MANIFEST).await {
+        Ok(Some(now)) if now.version == meta.version => Ok(meta),
+        Ok(_) => Err(StoreError::Retryable(anyhow::anyhow!(
+            "manifest write acknowledged but not confirmed by reading it back"
+        ))),
+        Err(e) => Err(e),
+    }
+}
+
+/// Clear `pending_create` (see `Registry::create_pending`): one CAS makes the repository
+/// visible with everything it was populated with. A lost response is settled by re-reading.
+pub(crate) async fn seal_create_impl(handle: &RepoHandle) -> Result<(), WalError> {
+    for _ in 0..8 {
+        let (manifest, known_version) = handle.manifest_pair();
+        if !manifest.pending_create {
+            return Ok(());
+        }
+        let mut updated: Manifest = (*manifest).clone();
+        updated.pending_create = false;
+        updated.revision += 1;
+        updated.updated_at = Some(time::now());
+        updated.writer = crate::handle::instance_id();
+        let mode = match &known_version {
+            Some(v) => PutMode::Update(v.clone()),
+            None => PutMode::Create,
+        };
+        match cas_manifest(&handle.store, &manifest, &updated, mode).await {
+            Ok(meta) => {
+                let _sync = handle.sync_mutex.lock().await;
+                if handle.adopt_manifest(Arc::new(updated.clone()), meta.version.clone()) {
+                    let mut state = handle.state.lock();
+                    state.manifest_version = Some(meta.version.as_str().to_string());
+                    state.revision = updated.revision;
+                    if state.packs_revision == manifest.revision {
+                        state.packs_revision = updated.revision;
+                    }
+                }
+                crate::state::save_state(handle.local.path(), &handle.state.lock().clone())?;
+                return Ok(());
+            }
+            Err(StoreError::PreconditionFailed { .. } | StoreError::Retryable(_)) => {
+                // Ours may have landed (then the re-read shows it sealed), or another writer
+                // moved the manifest: look again.
+                handle.sync_impl_level(crate::sync::SyncLevel::Refs).await?;
+            }
+            Err(e) => return Err(WalError::Store(e)),
+        }
+    }
+    Err(WalError::Retry { attempts: 8 })
+}
+
 /// After a successful manifest CAS: CAS-delete the burned orphans (best effort).
 pub(crate) async fn sweep_burned(store: &Prefixed, slot: &LogSlot) {
     for (key, version) in &slot.burned {
@@ -810,19 +941,12 @@ async fn process_batch(handle: &RepoHandle, batch: Vec<PublishRequest>) -> Resul
         updated.revision += 1;
 
         // CAS manifest
-        let buf = updated.encode_to_vec();
         let mode = match &known_version {
             Some(v) => PutMode::Update(v.clone()),
             None => PutMode::Create,
         };
 
-        let cas = handle
-            .store
-            .put(
-                keys::MANIFEST,
-                PutBody::Bytes(bytes::Bytes::from(buf)),
-                mode.into(),
-            )
+        let cas = crate::publish::cas_manifest(&handle.store, &manifest, &updated, mode)
             .instrument(span.clone())
             .await;
         // Decided from the bucket, never from the response alone (see `resolve_cas`).
@@ -1253,20 +1377,12 @@ pub(crate) async fn publish_compact_classified(
         updated.writer = writer.clone();
         updated.revision += 1;
 
-        let buf = updated.encode_to_vec();
         let mode = match &known_version {
             Some(v) => PutMode::Update(v.clone()),
             None => PutMode::Create,
         };
 
-        let cas = handle
-            .store
-            .put(
-                keys::MANIFEST,
-                PutBody::Bytes(bytes::Bytes::from(buf)),
-                mode.into(),
-            )
-            .await;
+        let cas = crate::publish::cas_manifest(&handle.store, &manifest, &updated, mode).await;
         let committed = match resolve_cas(&handle.store, &slot, cas, updated).await {
             CasOutcome::Committed(m, v) => Some((*m, v)),
             CasOutcome::Lost => None,
@@ -1396,15 +1512,7 @@ pub(crate) async fn annotate_pack_impl(
             Some(v) => PutMode::Update(v.clone()),
             None => PutMode::Create,
         };
-        match handle
-            .store
-            .put(
-                keys::MANIFEST,
-                PutBody::Bytes(bytes::Bytes::from(updated.encode_to_vec())),
-                mode.into(),
-            )
-            .await
-        {
+        match crate::publish::cas_manifest(&handle.store, &current, &updated, mode).await {
             Ok(meta) => {
                 let _sync = handle.sync_mutex.lock().await;
                 if !handle.adopt_manifest(Arc::new(updated.clone()), meta.version.clone()) {
@@ -1548,19 +1656,11 @@ pub(crate) async fn publish_settings_impl(
         updated.updated_at = Some(time::now());
         updated.writer = writer.clone();
         updated.revision += 1;
-        let buf = updated.encode_to_vec();
         let mode = match &known_version {
             Some(v) => PutMode::Update(v.clone()),
             None => PutMode::Create,
         };
-        let cas = handle
-            .store
-            .put(
-                keys::MANIFEST,
-                PutBody::Bytes(bytes::Bytes::from(buf)),
-                mode.into(),
-            )
-            .await;
+        let cas = crate::publish::cas_manifest(&handle.store, &manifest, &updated, mode).await;
         let direct = cas.as_ref().ok().map(|m| m.version.clone());
         match resolve_cas(&handle.store, &slot, cas, updated.clone()).await {
             CasOutcome::Committed(_, version) if direct.as_ref() == Some(&version) => {

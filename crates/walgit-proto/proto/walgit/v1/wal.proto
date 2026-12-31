@@ -65,6 +65,14 @@ message Manifest {
   // an interrupted removal never collide with the new repository's log. Empty in manifests
   // written before it existed.
   string incarnation = 14;
+  // Where this repository's objects live. 0: directly under the repository prefix (every
+  // repository created before layouts). 1: under `i/<incarnation>/`, everything but this
+  // manifest, so one incarnation's removal can never touch another's objects.
+  uint32 layout = 15;
+  // Set while the repository is being created and populated: readers treat it as absent.
+  // The creator clears it with one CAS once the repository is complete, so a create that
+  // fails or is cancelled is never seen half done. A later create takes such a manifest over.
+  bool pending_create = 16;
 }
 
 // D24: per-repository settings — a TOML document restricted to the sections a
